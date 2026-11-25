@@ -42,6 +42,7 @@
 |        | gps_file_delete        | 删除指定GPS数据文件             |                 |
 |        | update_ps              | 更新PS程序                      |                 |
 |        | update_pl              | 更新PL程序                      |                 |
+| 0x0efe | motor_auto             | 采集卡循环控制电机位置          |                 |
 | 0x0eff | xeryon_penerate        | xeryon电机数据透传              |                 |
 | 0x0f00 | motor_penerate         | epos2电机数据透传               |                 |
 | 0x0f01 |                        | 扩展板DA控制                    |        4        |
@@ -300,6 +301,24 @@ scp main.elf root@192.168.1.10:/home/root
 scp source.bit root@192.168.1.10:/home/root/boot/source.bit
 ssh root@192.168.1.10 cp /home/root/boot/source.bit /home/root/boot/sys_top.bit
 ```
+## 0x0efe — 采集卡循环控制电机位置
+
+| 字节        | 功能                        |
+| ----------- | --------------------------- |
+| byte[41],   | 电机循环间隔, 单位s, 默认5s |
+| byte[40],   | 1, 自动控制; 0, 停止        |
+| byte[39:36] | 波长4滤光片电机(epos2)      |
+| byte[35:32] | 波长4位置电机(xrt)          |
+| byte[31:28] | 波长4滤光片电机(epos2)      |
+| byte[27:24] | 波长4位置电机(xrt)          |
+| byte[23:20] | 波长3滤光片电机(epos2)      |
+| byte[19:16] | 波长3位置电机(xrt)          |
+| byte[15:12] | 波长2滤光片电机(epos2)      |
+| byte[11:08] | 波长2位置电机(xrt)          |
+| byte[07:04] | 波长1滤光片电机(epos2)      |
+| byte[03:00] | 波长1位置电机(xrt)          |
+
+
 
 ## 0x0eff — xeryon电机数据透传
 - 串口：/dev/ttyS3
