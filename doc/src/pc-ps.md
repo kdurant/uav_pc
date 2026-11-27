@@ -334,9 +334,8 @@ ssh root@192.168.1.10 cp /home/root/boot/source.bit /home/root/boot/sys_top.bit
 | `[3]` | 保留         | `0`        | 预留给后续扩展，当前恒为 0                   |
 
 ## 0x0eff — xeryon电机数据透传
-- 串口：/dev/ttyS3
+- 串口：/dev/ttyS5
 
-和0x0203命令使用的是同一串口，但他们使用在不同设备，不会同时使用
 
 ## 0x0f00 — epos2电机数据透传
 

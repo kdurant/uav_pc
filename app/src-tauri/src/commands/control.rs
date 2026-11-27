@@ -668,11 +668,11 @@ pub async fn motor_cycle_command(
 // ========== 串口命令透传 ==========
 
 /// 支持透传的命令码及设备端串口对应关系：
-/// 0x0200 → /dev/ttyS1；0x0203 → /dev/ttyS3；0x0eff → /dev/ttyS3；0x0f00 → /dev/ttyS2
+/// 0x0200 → /dev/ttyS1；0x0203 → /dev/ttyS3；0x0eff → /dev/ttyS5；0x0f00 → /dev/ttyS2
 pub const PASSTHROUGH_PORTS: [(u16, &str); 4] = [
     (0x0200, "/dev/ttyS1"),
     (0x0203, "/dev/ttyS3"),
-    (0x0eff, "/dev/ttyS3"),
+    (0x0eff, "/dev/ttyS5"),
     (0x0f00, "/dev/ttyS2"),
 ];
 
@@ -786,7 +786,7 @@ mod tests {
     fn test_passthrough_port_mapping() {
         assert_eq!(passthrough_port(0x0200), Some("/dev/ttyS1"));
         assert_eq!(passthrough_port(0x0203), Some("/dev/ttyS3"));
-        assert_eq!(passthrough_port(0x0eff), Some("/dev/ttyS3"));
+        assert_eq!(passthrough_port(0x0eff), Some("/dev/ttyS5"));
         assert_eq!(passthrough_port(0x0f00), Some("/dev/ttyS2"));
         assert_eq!(passthrough_port(0x0300), None);
     }

@@ -16,11 +16,11 @@ const emit = defineEmits<{
     (e: "update:visible", value: boolean): void;
 }>();
 
-/** 支持透传的命令码、设备端串口以及测试时需要短接的引脚 */
+/** 支持透传的命令码、设备端串口以及测试时需要短接的引脚（未知时留空） */
 const COMMANDS = [
     { value: 0x0200, port: "/dev/ttyS1", short: "J3.1 ↔ J3.3" },
     { value: 0x0203, port: "/dev/ttyS3", short: "J7.1 ↔ J7.3" },
-    { value: 0x0eff, port: "/dev/ttyS3", short: "J7.1 ↔ J7.3" },
+    { value: 0x0eff, port: "/dev/ttyS5", short: "" },
     { value: 0x0f00, port: "/dev/ttyS2", short: "J5.1 ↔ J5.3" },
 ];
 
@@ -47,19 +47,22 @@ const selectedPort = computed(
     () => COMMANDS.find((c) => c.value === selectedCmd.value)?.port ?? "-"
 );
 const selectedShort = computed(
-    () => COMMANDS.find((c) => c.value === selectedCmd.value)?.short ?? "-"
+    () => COMMANDS.find((c) => c.value === selectedCmd.value)?.short ?? ""
+);
+const shortText = computed(() =>
+    selectedShort.value ? `短接 ${selectedShort.value}` : "短接引脚待确认"
 );
 
 /**
- * 0x0203 与 0x0eff 共用 ttyS3，设备端 [uart.port3].role 只能二选一，
- * 选错角色时设备会静默丢弃数据，因此需要提前提示修改设备配置文件。
+ * 0x0203（倍频模块）与 0x0eff（XRT 电机）现在使用独立串口：
+ * 0x0203 → ttyS3，0x0eff → ttyS5，不再需要二选一。
  */
 const configTip = computed(() => {
     if (selectedCmd.value === 0x0203) {
-        return '需确认设备端 config.toml：[uart.port3] role = "double"。若已改为 "motor_xeryon"，0x0203 将不会转发。';
+        return '需确认设备端 config.toml：[uart.port3] device = "/dev/ttyS3"，role = "double"。';
     }
     if (selectedCmd.value === 0x0eff) {
-        return '需把设备端 config.toml 的 [uart.port3] role 改为 "motor_xeryon" 并重启设备程序。0x0203 与 0x0eff 共用 ttyS3，二选一；若仍为 "double"，0x0eff 会被设备静默丢弃。';
+        return '0x0eff 使用独立串口 /dev/ttyS5，需确认设备端 config.toml 已配置 [uart.port5]：device = "/dev/ttyS5"，role = "motor_xeryon"，并重启设备程序。';
     }
     return "";
 });
@@ -129,9 +132,12 @@ async function send() {
             timeoutMs: timeoutMs.value,
         });
         if (!responses.length) {
+            const shortHint = selectedShort.value
+                ? `是否已短接 ${selectedShort.value}`
+                : `是否已短接 ${selectedPort.value} 的 RX/TX`;
             pushEntry(
                 "info",
-                `等待 ${timeoutMs.value}ms 未收到任何回包，请检查设备端是否已短接 ${selectedShort.value}（${selectedPort.value} 的 RX/TX），或确认设备固件是否支持 0x${selectedCmd.value.toString(16).padStart(4, "0")} 透传`
+                `等待 ${timeoutMs.value}ms 未收到任何回包，请检查设备端${shortHint}，或确认设备固件是否支持 0x${selectedCmd.value.toString(16).padStart(4, "0")} 透传`
             );
         } else {
             for (const resp of responses) {
@@ -215,7 +221,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
           <div class="port-bar">
             <span class="port-label">当前串口</span>
             <span class="port-value">{{ selectedPort }}</span>
-            <span class="port-short">短接 {{ selectedShort }}</span>
+            <span class="port-short">{{ shortText }}</span>
             <span class="port-cmd">{{ formatCmd(selectedCmd) }}</span>
           </div>
 
@@ -257,7 +263,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
           <p v-else class="hint">
             测试前请确认设备端已外部短接对应串口的 RX/TX；命令、串口与短接引脚对应关系：
             0x0200 → /dev/ttyS1（J3.1、J3.3）· 0x0203 → /dev/ttyS3（J7.1、J7.3）·
-            0x0eff → /dev/ttyS3（J7.1、J7.3）· 0x0f00 → /dev/ttyS2（J5.1、J5.3）
+            0x0eff → /dev/ttyS5（独立串口，短接引脚待确认）· 0x0f00 → /dev/ttyS2（J5.1、J5.3）
           </p>
 
           <div class="log-head">
@@ -477,7 +483,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
   white-space: nowrap;
 }
 
-/* 0x0203 / 0x0eff 的设备端串口角色提示 */
+/* 0x0203 / 0x0eff 的设备端串口配置提示 */
 .config-tip {
   margin: 0 0 10px;
   padding: 8px 10px;

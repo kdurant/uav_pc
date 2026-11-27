@@ -154,15 +154,15 @@ display_points = 180
 2. 支持命令码与设备端串口对应关系：
    - 0x0200 → /dev/ttyS1，短接 J3.1、J3.3
    - 0x0203 → /dev/ttyS3，短接 J7.1、J7.3
-   - 0x0eff → /dev/ttyS3，短接 J7.1、J7.3
+   - 0x0eff → /dev/ttyS5（独立串口，短接引脚待确认）
    - 0x0f00 → /dev/ttyS2，短接 J5.1、J5.3
 3. 输入字符后点击「发送」，上位机把数据原样下发；日志区分 TX / RX，并同时显示文本与十六进制
 4. 测试前需在设备端按上表短接对应引脚，发送的数据会被回环回来；等待窗口默认 600ms，可按需调整
 
-> 0x0203 与 0x0eff 共用 /dev/ttyS3，设备端 `config.toml` 的 `[uart.port3].role`
-> 只能设为 `"double"` 或 `"motor_xeryon"`，二者互斥：
-> 测试 0x0203 需 `role = "double"`；测试 0x0eff 需 `role = "motor_xeryon"` 并重启设备程序。
-> 角色不匹配时设备侧会静默丢弃数据，上位机会表现为收不到回包。
+> 0x0203（倍频模块）与 0x0eff（XRT 电机）现在使用独立串口：
+> 0x0203 → `/dev/ttyS3`（设备端 `[uart.port3].role = "double"`），
+> 0x0eff → `/dev/ttyS5`（设备端 `[uart.port5]` 配置 `device = "/dev/ttyS5"`、`role = "motor_xeryon"`）。
+> 修改设备配置后需要重启设备程序；角色配置缺失时设备会静默丢弃数据，上位机表现为收不到回包。
 
 ## 设备电源
 1. 重启：发送 0x0103（内容 0x01），设备约 25 秒后可重新连接
