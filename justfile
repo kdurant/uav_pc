@@ -6,5 +6,5 @@ document_local:
 document_remote:
     scp -r doc/* wj@47.96.101.118:/home/wj/document/uav_doc
 
-
-
+app-run:
+    cd app && npm run tauri dev
