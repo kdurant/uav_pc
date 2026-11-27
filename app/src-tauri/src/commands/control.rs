@@ -598,6 +598,73 @@ pub async fn motor_command(
     }
 }
 
+// ========== 0x0efe 波长循环控制 ==========
+
+/// 单个波长的目标位置
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct MotorCycleTarget {
+    /// XRT（位置电机）目标位置
+    pub xrt: i32,
+    /// EPOS2（滤光片电机）目标位置
+    pub epos2: u32,
+}
+
+/// 采集卡循环控制电机位置（0x0efe）。
+///
+/// 负载固定 42 字节：5 组 × (XRT i32 + EPOS2 u32，大端) + [40] 使能 + [41] 间隔秒。
+/// 启用后设备会先回零，再按波长 1~5 循环切换；设备通过 0x0efe 上报异常状态。
+fn build_motor_cycle_payload(
+    enable: bool,
+    interval_s: u32,
+    targets: &[MotorCycleTarget],
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(42);
+    for target in targets.iter().take(5) {
+        payload.extend_from_slice(&target.xrt.to_be_bytes());
+        payload.extend_from_slice(&target.epos2.to_be_bytes());
+    }
+    payload.resize(40, 0);
+    payload.push(if enable { 1 } else { 0 });
+    // 停止时设备忽略间隔值，填 0 即可
+    payload.push(if enable { interval_s as u8 } else { 0 });
+    payload
+}
+
+#[tauri::command]
+pub async fn motor_cycle_command(
+    app: AppHandle,
+    device_ip: String,
+    enable: bool,
+    interval_s: u32,
+    targets: Vec<MotorCycleTarget>,
+) -> Result<(), String> {
+    if targets.len() != 5 {
+        return Err(format!(
+            "波长循环需要 5 组目标位置，当前为 {} 组",
+            targets.len()
+        ));
+    }
+    if enable && !(1..=255).contains(&interval_s) {
+        return Err("循环间隔必须在 1~255 秒之间".into());
+    }
+
+    let payload = build_motor_cycle_payload(enable, interval_s, &targets);
+
+    // 与 EPOS2 / XRT 透传共用串行锁：循环启用后串口由设备电机线程独占
+    let _op = acquire_op_lock(&app).await;
+    let network = get_or_init_network(&app).await?;
+    let target = device_target(&app, &device_ip).await?;
+    send_frame(&app, &network, target, 0x0efe, payload).await?;
+
+    log::info!(
+        "Motor cycle {} (interval {}s, targets {:?})",
+        if enable { "start" } else { "stop" },
+        interval_s,
+        targets
+    );
+    Ok(())
+}
+
 // ========== 串口命令透传 ==========
 
 /// 支持透传的命令码及设备端串口对应关系：
@@ -628,7 +695,7 @@ pub struct PassthroughResponse {
 }
 
 /// 周期性/状态类帧：透传等待窗口内会持续上报，需过滤掉，避免误判为回环数据
-const PASSTHROUGH_IGNORED_CMDS: [u16; 3] = [0x0100, 0x0102, 0x0300];
+const PASSTHROUGH_IGNORED_CMDS: [u16; 4] = [0x0100, 0x0102, 0x0300, 0x0efe];
 
 /// 串口命令透传：把用户数据原样发给设备，由设备转发到对应串口。
 /// 设备串口需在外部短接 RX/TX，才能把发送数据回环回来。
@@ -722,5 +789,34 @@ mod tests {
         assert_eq!(passthrough_port(0x0eff), Some("/dev/ttyS3"));
         assert_eq!(passthrough_port(0x0f00), Some("/dev/ttyS2"));
         assert_eq!(passthrough_port(0x0300), None);
+    }
+
+    #[test]
+    fn test_motor_cycle_payload_layout() {
+        let targets = vec![
+            MotorCycleTarget {
+                xrt: 0x0102_0304,
+                epos2: 0x0506_0708,
+            },
+            MotorCycleTarget {
+                xrt: -2,
+                epos2: 0x1112_1314,
+            },
+            MotorCycleTarget { xrt: 3, epos2: 4 },
+            MotorCycleTarget { xrt: 5, epos2: 6 },
+            MotorCycleTarget { xrt: 7, epos2: 8 },
+        ];
+
+        let payload = build_motor_cycle_payload(true, 9, &targets);
+        assert_eq!(payload.len(), 42);
+        assert_eq!(&payload[0..8], &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(&payload[8..12], &(-2i32).to_be_bytes());
+        assert_eq!(payload[40], 1);
+        assert_eq!(payload[41], 9);
+
+        let stop = build_motor_cycle_payload(false, 0, &targets);
+        assert_eq!(stop.len(), 42);
+        assert_eq!(stop[40], 0);
+        assert_eq!(stop[41], 0);
     }
 }

@@ -120,6 +120,11 @@ async fn background_udp_listener(
                     } else {
                         log::trace!("Ignored 0x0300 from non-connected device {}", addr);
                     }
+                } else if frame.cmd == 0x0efe {
+                    // 波长循环异常状态（event / 波长 / 未到位位图 / 保留）
+                    if from_connected {
+                        let _ = app.emit("motor-cycle-status", frame.data.clone());
+                    }
                 } else {
                     log::trace!("Received cmd 0x{:04x} from {}", frame.cmd, addr);
                 }
@@ -184,6 +189,7 @@ pub fn run() {
             commands::set_preview_refresh_ms,
             commands::laser_command,
             commands::motor_command,
+            commands::motor_cycle_command,
             commands::passthrough_command,
             commands::load_temperature_history,
             commands::save_temperature_history,
