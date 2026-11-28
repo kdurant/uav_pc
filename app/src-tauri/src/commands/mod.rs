@@ -43,6 +43,21 @@ pub struct SsdFile {
     pub size: u64,
 }
 
+/// 开始存储时为本次文件分配的地址信息
+#[derive(Debug, Clone, Serialize)]
+pub struct SsdStoreStarted {
+    /// 文件名
+    pub filename: String,
+    /// 文件表槽位（0 基）
+    pub slot: u32,
+    /// 文件名存放扇区
+    pub name_lba: u64,
+    /// 采集数据起始扇区（512 字节）
+    pub start_lba: u64,
+    /// 采集数据起始字节偏移
+    pub start_byte: u64,
+}
+
 /// SSD 扇区大小（字节）
 const SSD_SECTOR_SIZE: u64 = 512;
 /// 文件表最大条目数（fs.md：扇区 0~2047，每个文件占 2 个扇区）

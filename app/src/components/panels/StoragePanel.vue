@@ -8,6 +8,7 @@ import type {
   SsdDownloadProgress,
   SsdDownloadState,
   SsdFile,
+  SsdStoreStarted,
   SystemStatus,
 } from "../../types";
 import StorageDrawer from "../StorageDrawer.vue";
@@ -30,6 +31,12 @@ const storeFilename = ref("");
 // 手动输入的名字则保持复用
 const storeFilenameAuto = ref(false);
 const storeBusy = ref(false);
+/** 本次（或最近一次）开始存储时分配的数据起始地址 */
+const storeStart = ref<SsdStoreStarted | null>(null);
+
+const isStoring = computed(
+  () => storeEnabled.value || props.status?.ssd_store_enable === 1
+);
 
 /** 默认文件名：uav_YYYYMMDD_HHMMSS */
 function defaultStoreName(): string {
@@ -59,11 +66,14 @@ async function toggleStore() {
 
   storeBusy.value = true;
   try {
-    await invoke("set_ssd_store", {
+    const started = await invoke<SsdStoreStarted | null>("set_ssd_store", {
       deviceIp: props.deviceIp,
       enable,
       filename: storeFilename.value.trim(),
     });
+    if (enable && started) {
+      storeStart.value = started;
+    }
     if (!enable) {
       // 停止后稍等设备写完结束地址，再静默刷新文件摘要
       await new Promise((r) => setTimeout(r, 400));
@@ -549,6 +559,20 @@ async function doDeleteAllGpsFiles() {
           <span class="switch-track"><span class="switch-thumb"></span></span>
         </label>
       </div>
+      <div v-if="storeStart" class="store-start" :class="{ active: isStoring }">
+        <div class="store-start-row">
+          <span class="store-start-label">
+            {{ isStoring ? "本次文件起始地址" : "最近一次文件起始地址" }}
+          </span>
+          <span class="store-start-value">
+            {{ storeStart.start_lba.toLocaleString("zh-CN") }} 扇区
+          </span>
+        </div>
+        <p class="store-start-sub">
+          字节偏移 {{ storeStart.start_byte.toLocaleString("zh-CN") }}
+          （{{ formatSize(storeStart.start_byte) }}）· 文件表槽位 {{ storeStart.slot }}
+        </p>
+      </div>
       <p v-if="props.status && props.status.sata_dev_identify_done !== 1" class="hint">
         SATA 未连接，无法开始存储，请检查硬盘连接。
       </p>
@@ -739,5 +763,50 @@ async function doDeleteAllGpsFiles() {
 .store-estimate .hint {
   margin-top: 5px;
   font-size: 10.5px;
+}
+
+/* 本次写入文件的起始地址 */
+.store-start {
+  margin-top: 8px;
+  padding: 8px 11px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.store-start.active {
+  border-color: #bfe3cd;
+  background: var(--success-soft);
+}
+
+.store-start-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.store-start-label {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.store-start-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.store-start.active .store-start-value {
+  color: var(--success);
+}
+
+.store-start-sub {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-tertiary);
 }
 </style>

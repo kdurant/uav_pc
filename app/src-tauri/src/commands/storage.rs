@@ -228,7 +228,7 @@ pub async fn set_ssd_store(
     device_ip: String,
     enable: bool,
     filename: Option<String>,
-) -> Result<(), String> {
+) -> Result<Option<SsdStoreStarted>, String> {
     let _ssd = acquire_ssd_lock(&app).await;
     let network = get_or_init_network(&app).await?;
 
@@ -242,7 +242,7 @@ pub async fn set_ssd_store(
     if !enable {
         send_ssd_command(&network, &target, 0x0406, 0u32.to_be_bytes().to_vec(), seq).await?;
         log::info!("Stop SSD store on {}", device_ip);
-        return Ok(());
+        return Ok(None);
     }
 
     let name = filename.unwrap_or_default();
@@ -289,7 +289,13 @@ pub async fn set_ssd_store(
         dir.max_end,
         device_ip
     );
-    Ok(())
+    Ok(Some(SsdStoreStarted {
+        filename: name,
+        slot: slot as u32,
+        name_lba: (2 * slot) as u64,
+        start_lba: dir.max_end,
+        start_byte: dir.max_end * SSD_SECTOR_SIZE,
+    }))
 }
 
 /// 系统指令（0x0110）收到最后一个包后的静默判定窗口

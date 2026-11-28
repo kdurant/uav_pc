@@ -174,6 +174,15 @@ export interface SaveConfigResult {
     restart_required: boolean;
 }
 
+/** 开始 SSD 存储时分配的地址信息（对应 Rust SsdStoreStarted） */
+export interface SsdStoreStarted {
+    filename: string;
+    slot: number;
+    name_lba: number;
+    start_lba: number;
+    start_byte: number;
+}
+
 /** 激光器实时状态（对应 Rust LaserStatus） */
 export interface LaserStatus {
     /** 开关状态：0 关闭，其它为开启 */
