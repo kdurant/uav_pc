@@ -17,21 +17,44 @@ const EXIT_NO_DEVICE: i32 = 4;
 const EXIT_PORT_BUSY: i32 = 5;
 
 #[derive(Parser)]
-#[command(name = "uav", version, about = "UAV 采集卡命令行工具", long_about = None)]
+#[command(
+    name = "uav",
+    version,
+    disable_help_subcommand = true,
+    about = "UAV 采集卡命令行工具（现场调试用）",
+    long_about = "UAV 采集卡命令行工具。\n\n直接通过 UDP 与采集卡通信：查询状态、控制激光器/电机/采集参数、执行设备端命令。\n与上位机 GUI 共用 config.toml 和同一套协议，但两者使用相同的本地端口，不能同时运行。",
+    after_help = "\
+设备地址：--ip > config.toml [basic].device_ip > 广播发现
+          广播发现到多台设备时会全部列出，需用 --ip 指定其中一台
+
+示例：
+  uav discover                        搜索设备
+  uav status                          读取一次状态
+  uav status -w                       持续刷新（Ctrl-C 退出）
+  uav --ip 192.168.1.10 status --json 输出 JSON
+  uav laser status                    查询激光器
+  uav laser open                      打开激光器（需确认）
+  uav capture set --len 6000 --first-pos 100 --first-len 200
+  uav sh \"df -h\"                      执行设备端命令
+
+退出码：
+  0 成功    1 运行失败    2 参数错误    4 未发现设备    5 端口占用
+  运行失败时 stderr 会给出原因，RUST_LOG=debug 可查看通信日志"
+)]
 struct Cli {
     /// 设备 IP（缺省依次取 config.toml 的 device_ip、广播发现）
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_name = "IP")]
     ip: Option<String>,
 
     /// 配置文件路径（缺省为可执行文件同目录的 config.toml）
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// 输出 JSON（便于脚本解析）
+    /// 输出 JSON（便于脚本解析；不支持与 status -w 同时使用）
     #[arg(long, global = true)]
     json: bool,
 
-    /// 跳过危险操作确认
+    /// 跳过危险操作确认（激光器开关/电流/重频、电机动作、采集启停）
     #[arg(long, short = 'y', global = true)]
     yes: bool,
 
@@ -42,9 +65,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// 广播搜索设备
+    #[command(
+        long_about = "广播搜索局域网内的采集卡。\n\n- config.toml 中 broadcast_search = false 时直接返回 [basic].device_ip，不广播\n- 指定 --ip 时不广播，直接回显该地址\n- 超时约 1.5 秒，未找到时退出码为 4",
+        after_help = "示例：\n  uav discover\n  uav --ip 192.168.1.10 discover"
+    )]
     Discover,
 
     /// 读取设备状态
+    #[command(
+        long_about = "读取一次设备状态：版本、运行时间、采集开关与参数、触发模式与频率、\n板载温度、电机转速、存储与 SATA、GPS、两段提取参数、状态位。\n\n查询后会自动关闭设备的状态推送，避免影响下次打开 GUI。",
+        after_help = "示例：\n  uav status\n  uav status -w              持续刷新（Ctrl-C 退出）\n  uav --json status          输出完整 JSON（含所有 ADC/状态位字段）"
+    )]
     Status {
         /// 持续刷新，Ctrl-C 退出
         #[arg(short, long)]
@@ -52,35 +83,61 @@ enum Command {
     },
 
     /// 激光器控制
+    #[command(
+        long_about = "激光器控制。仅支持 AA55 协议的 nanjing_20k / connet_20k，\n当前配置为其他类型时会直接拒绝。\n\n子命令：\n  status        查询实时状态（温度、电流、功率）\n  open          打开激光器\n  close         关闭激光器\n  mode <0|1>    0 内触发 / 1 外触发\n  current <mA>  设置电流，0~8000\n  freq <Hz>     设置重频，1~100000\n\n打开激光器后会自动重新下发电流（激光器关闭会把内部电流清零）。",
+        after_help = "示例：\n  uav laser status\n  uav laser open\n  uav laser mode 1\n  uav laser current 4300\n  uav laser freq 20000"
+    )]
     Laser {
         #[command(subcommand)]
         action: LaserCmd,
     },
 
     /// 电机控制
+    #[command(
+        long_about = "电机控制（0x0f00 透传 EPOS2）。\n\n子命令：\n  status          读取实际位置与速度\n  init            初始化（故障复位/关机/暂停/速度模式）\n  run <r/s>       以指定速度运行，0~3571\n  stop            停止\n  move <pos>      绝对定位，单位编码器步数\n  home [method]   开始回零，方法 0~35，默认 34\n  home-stop       停止回零\n\n所有动作都会改变设备状态，默认需要输入 y 确认。",
+        after_help = "示例：\n  uav motor status\n  uav motor init\n  uav motor run 100\n  uav motor move 12345\n  uav motor home"
+    )]
     Motor {
         #[command(subcommand)]
         action: MotorCmd,
     },
 
     /// 采集参数与采集开关
+    #[command(
+        long_about = "采集参数与采集开关。\n\n子命令：\n  show      读取设备当前参数\n  set       下发参数（可只指定其中几项）\n  start     开始采集（0x0300）\n  stop      停止采集（0x0300）\n\n参数含义：\n  --len         采样长度（点，1 点 = 1 ns）\n  --coe         抽样率\n  --first-pos   第一段起点\n  --first-len   第一段长度（0 表示不采集）\n  --second-pos  第二段搜索起点\n  --second-len  第二段长度（0 表示不采集）\n  --sum-level   和阈值\n  --min-level   值阈值",
+        after_help = "示例：\n  uav capture show\n  uav capture set --len 6000 --coe 1000\n  uav capture set --first-pos 100 --first-len 200 \\\n                  --second-pos 400 --second-len 400 \\\n                  --sum-level 1000 --min-level 500\n  uav capture start\n  uav capture stop"
+    )]
     Capture {
         #[command(subcommand)]
         action: CaptureCmd,
     },
 
-    /// 设置触发方式
+    /// 设置信号采集模式
+    #[command(
+        long_about = "设置信号采集模式（0x0f03）。\n\n  inner     内触发：采集卡内部定时器产生触发\n  external  外触发：激光器同步信号触发\n  pin       窗口回波触发：PIN 通道阈值比较触发\n\npin 模式会先下发 config.toml [capture].pin_threshold 作为触发阈值。",
+        after_help = "示例：\n  uav trigger inner\n  uav trigger external\n  uav trigger pin"
+    )]
     Trigger {
-        /// inner / external / pin
+        /// 触发方式：inner / external / pin
+        #[arg(value_name = "MODE")]
         mode: String,
     },
 
     /// 列出设备端 GPS 数据文件
+    #[command(
+        long_about = "列出设备 SD 卡 GPS 目录下的文件。目录取自 config.toml [gps].dir。\n未插入 SD 卡时返回错误。",
+        after_help = "示例：\n  uav gps\n  uav --json gps"
+    )]
     Gps,
 
     /// 执行设备端 shell 命令（0x0110）
+    #[command(
+        long_about = "通过 0x0110 在设备端执行 shell 命令，设备逐行返回输出。\n\n注意：\n- 单条命令最长等待 3 秒，超出会被截断\n- 每条命令都是新的 shell，cd 不会保留\n- 输出较大时建议加 | head 限制",
+        after_help = "示例：\n  uav sh \"df -h\"\n  uav sh \"dmesg | tail -40\"\n  uav sh \"ps aux | head\"\n  uav sh \"cat /proc/loadavg\""
+    )]
     Sh {
         /// 命令内容，例如 "df -h"
+        #[arg(value_name = "CMD")]
         command: String,
     },
 }
@@ -94,11 +151,23 @@ enum LaserCmd {
     /// 关闭激光器
     Close,
     /// 设置工作模式：0 内触发 / 1 外触发
-    Mode { value: u8 },
+    Mode {
+        /// 0 内触发 / 1 外触发
+        #[arg(value_name = "MODE")]
+        value: u8,
+    },
     /// 设置电流（mA）
-    Current { ma: u32 },
+    Current {
+        /// 电流（mA），0~8000
+        #[arg(value_name = "MA")]
+        ma: u32,
+    },
     /// 设置重频（Hz）
-    Freq { hz: u32 },
+    Freq {
+        /// 重频（Hz），1~100000
+        #[arg(value_name = "HZ")]
+        hz: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -108,14 +177,23 @@ enum MotorCmd {
     /// 初始化
     Init,
     /// 以指定速度运行（r/s）
-    Run { speed: i32 },
+    Run {
+        /// 目标速度（r/s），0~3571
+        #[arg(value_name = "RPS")]
+        speed: i32,
+    },
     /// 停止
     Stop,
     /// 移动到绝对位置（编码器步数）
-    Move { position: i32 },
+    Move {
+        /// 目标位置（编码器步数）
+        #[arg(value_name = "POS")]
+        position: i32,
+    },
     /// 开始回零，默认方法 34
     Home {
-        #[arg(default_value_t = 34)]
+        /// 回零方法，0~35
+        #[arg(value_name = "METHOD", default_value_t = 34)]
         method: i32,
     },
     /// 停止回零
@@ -127,30 +205,31 @@ enum CaptureCmd {
     /// 读取设备当前采集参数
     Show,
     /// 下发采集参数（至少指定一项）
+    #[command(after_help = "示例：\n  uav capture set --len 6000\n  uav capture set --first-pos 100 --first-len 200\n  uav capture set --sum-level 1000 --min-level 500")]
     Set {
-        /// 采样长度（点）
-        #[arg(long)]
+        /// 采样长度（点，1 点 = 1 ns）
+        #[arg(long, value_name = "N")]
         len: Option<u32>,
         /// 抽样率
-        #[arg(long)]
+        #[arg(long, value_name = "N")]
         coe: Option<u32>,
         /// 第一段起点
-        #[arg(long)]
+        #[arg(long, value_name = "N")]
         first_pos: Option<u32>,
-        /// 第一段长度
-        #[arg(long)]
+        /// 第一段长度（0 表示不采集）
+        #[arg(long, value_name = "N")]
         first_len: Option<u32>,
         /// 第二段搜索起点
-        #[arg(long)]
+        #[arg(long, value_name = "N")]
         second_pos: Option<u32>,
-        /// 第二段长度
-        #[arg(long)]
+        /// 第二段长度（0 表示不采集）
+        #[arg(long, value_name = "N")]
         second_len: Option<u32>,
         /// 和阈值
-        #[arg(long)]
+        #[arg(long, value_name = "N")]
         sum_level: Option<u32>,
         /// 值阈值
-        #[arg(long)]
+        #[arg(long, value_name = "N")]
         min_level: Option<u32>,
     },
     /// 开始采集
