@@ -6,7 +6,7 @@
 //! 表结构是「一台设备一行」的扁平表，字段由 NocoDB 决定，前端通过
 //! `nocodb_columns` 动态渲染表单，所以新增列不需要改代码。
 
-use crate::config::AppConfig;
+use uav_device::config::AppConfig;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::time::Duration;

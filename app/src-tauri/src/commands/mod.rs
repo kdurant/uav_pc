@@ -1,8 +1,8 @@
-use crate::config::AppConfig;
-use crate::nanjing_20k::{self, LaserStatus};
-use crate::motor::{self, MotorState};
-use crate::network::UdpNetwork;
-use crate::protocol::{Frame, SourceAddr, DestAddr};
+use uav_device::config::AppConfig;
+use uav_device::nanjing_20k::{self, LaserStatus};
+use uav_device::motor::{self, MotorState};
+use uav_device::network::UdpNetwork;
+use uav_device::protocol::{Frame, SourceAddr, DestAddr};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -65,7 +65,7 @@ pub struct NetworkState {    pub network: Option<Arc<UdpNetwork>>,
     /// 这些命令需要独占 UDP 应答通道，避免两个操作互相收到对方的响应。
     pub op_lock: Arc<tokio::sync::Mutex<()>>,
     /// 最近一次系统状态：SSD 下载前用于检查存储/SATA 状态
-    pub last_status: Option<crate::status::SystemStatus>,
+    pub last_status: Option<uav_device::status::SystemStatus>,
     /// SSD 相关操作（文件列表/存储/下载）的串行化锁
     pub ssd_lock: Arc<tokio::sync::Mutex<()>>,
     /// 文件下载锁：SSD 下载和 SD 卡下载不能同时进行
@@ -147,14 +147,14 @@ fn dir_is_writable(dir: &std::path::Path) -> bool {
 fn temperature_history_path(app: &AppHandle) -> std::path::PathBuf {
     TEMP_HISTORY_PATH
         .get_or_init(|| {
-            let exe_dir = crate::config::app_dir();
+            let exe_dir = uav_device::config::app_dir();
             let dir = if dir_is_writable(&exe_dir) {
                 exe_dir
             } else {
                 let fallback = app
                     .path()
                     .app_data_dir()
-                    .unwrap_or_else(|_| crate::config::app_dir());
+                    .unwrap_or_else(|_| uav_device::config::app_dir());
                 log::warn!(
                     "Executable directory is not writable, using {} for temperature history",
                     fallback.display()
@@ -202,13 +202,13 @@ pub async fn save_temperature_history(
 
 /// 读取温度历史配置
 #[tauri::command]
-pub fn get_temperature_config(app: AppHandle) -> crate::config::TemperatureConfig {
+pub fn get_temperature_config(app: AppHandle) -> uav_device::config::TemperatureConfig {
     current_config(&app).temperature
 }
 
 /// 读取雷达显示名称、激光器类型和自定义信息
 #[tauri::command]
-pub fn get_radar_config(app: AppHandle) -> crate::config::RadarConfig {
+pub fn get_radar_config(app: AppHandle) -> uav_device::config::RadarConfig {
     current_config(&app).radar
 }
 
@@ -254,7 +254,7 @@ pub async fn get_local_endpoint(app: AppHandle) -> LocalEndpoint {
 /// config.toml 的实际路径，界面上展示给用户
 #[tauri::command]
 pub fn get_config_path() -> String {
-    crate::config::config_path().display().to_string()
+    uav_device::config::config_path().display().to_string()
 }
 
 /// 保存配置到 config.toml，并同步更新内存中的配置：
@@ -262,7 +262,7 @@ pub fn get_config_path() -> String {
 #[tauri::command]
 pub fn save_app_config(app: AppHandle, config: AppConfig) -> Result<SaveConfigResult, String> {
     config.validate()?;
-    let path = crate::config::config_path();
+    let path = uav_device::config::config_path();
 
     let state = app.state::<ConfigState>();
     let restart_required = {
@@ -316,7 +316,7 @@ pub struct ApplyDeviceConfigResult {
 /// 本地是否存在设备专用配置（用于连接后先加载本地，再异步比对服务器）
 #[tauri::command]
 pub fn local_device_config_exists(sn: String) -> bool {
-    crate::config::config_sn_path(&sn)
+    uav_device::config::config_sn_path(&sn)
         .map(|p| p.exists())
         .unwrap_or(false)
 }
@@ -324,7 +324,7 @@ pub fn local_device_config_exists(sn: String) -> bool {
 /// 解析设备专用配置：本地文件是否存在、网络是否可用、服务器是否有记录
 #[tauri::command]
 pub async fn resolve_device_config(sn: String) -> Result<DeviceConfigResolution, String> {
-    let local_exists = crate::config::config_sn_path(&sn)
+    let local_exists = uav_device::config::config_sn_path(&sn)
         .map(|p| p.exists())
         .unwrap_or(false);
 
@@ -332,7 +332,7 @@ pub async fn resolve_device_config(sn: String) -> Result<DeviceConfigResolution,
         Ok(Some(params)) => {
             // 本地已有配置时，逐字段比较服务器参数
             let diff = if local_exists {
-                crate::config::config_sn_path(&sn)
+                uav_device::config::config_sn_path(&sn)
                     .and_then(|path| AppConfig::load(&path).ok())
                     .map(|local| params.diff_items(&local))
                     .unwrap_or_default()
@@ -380,7 +380,7 @@ pub async fn apply_device_config(
     sn: String,
     use_remote: bool,
 ) -> Result<ApplyDeviceConfigResult, String> {
-    let path = crate::config::config_sn_path(&sn)
+    let path = uav_device::config::config_sn_path(&sn)
         .ok_or_else(|| format!("无效的设备 SN: {sn}"))?;
     let base = current_config(&app);
 
@@ -867,7 +867,7 @@ pub use storage::*;
 #[cfg(test)]
 mod tests {
     use super::{config_restart_required, resolve_device_ip};
-    use crate::config::AppConfig;
+    use uav_device::config::AppConfig;
     use std::net::SocketAddr;
 
     #[test]

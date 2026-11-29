@@ -1,0 +1,11 @@
+[package]
+name = "uav-device"
+version = "0.1.0"
+edition = "2021"
+description = "UAV 采集卡设备协议与命令封装（不依赖 Tauri）"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt-multi-thread"] }
+log = "0.4"

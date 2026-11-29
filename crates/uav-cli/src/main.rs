@@ -1,0 +1,684 @@
+//! UAV 采集卡命令行工具。
+//!
+//! 面向现场调试：查询状态、控制激光器/电机/采集参数、执行设备端命令。
+//! 与 GUI 共用 `uav-device` 的协议实现，但使用独立进程与 UDP 端口。
+//!
+//! 退出码：0 成功 / 1 运行失败 / 2 参数错误 / 4 未发现设备 / 5 端口占用
+
+use clap::{Parser, Subcommand};
+use std::io::Write;
+use std::path::PathBuf;
+use uav_device::config::AppConfig;
+use uav_device::session::{DeviceSession, LaserAction, MotorAction};
+use uav_device::status::SystemStatus;
+
+const EXIT_FAIL: i32 = 1;
+const EXIT_NO_DEVICE: i32 = 4;
+const EXIT_PORT_BUSY: i32 = 5;
+
+#[derive(Parser)]
+#[command(name = "uav", version, about = "UAV 采集卡命令行工具", long_about = None)]
+struct Cli {
+    /// 设备 IP（缺省依次取 config.toml 的 device_ip、广播发现）
+    #[arg(long, global = true)]
+    ip: Option<String>,
+
+    /// 配置文件路径（缺省为可执行文件同目录的 config.toml）
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// 输出 JSON（便于脚本解析）
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// 跳过危险操作确认
+    #[arg(long, short = 'y', global = true)]
+    yes: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 广播搜索设备
+    Discover,
+
+    /// 读取设备状态
+    Status {
+        /// 持续刷新，Ctrl-C 退出
+        #[arg(short, long)]
+        watch: bool,
+    },
+
+    /// 激光器控制
+    Laser {
+        #[command(subcommand)]
+        action: LaserCmd,
+    },
+
+    /// 电机控制
+    Motor {
+        #[command(subcommand)]
+        action: MotorCmd,
+    },
+
+    /// 采集参数与采集开关
+    Capture {
+        #[command(subcommand)]
+        action: CaptureCmd,
+    },
+
+    /// 设置触发方式
+    Trigger {
+        /// inner / external / pin
+        mode: String,
+    },
+
+    /// 列出设备端 GPS 数据文件
+    Gps,
+
+    /// 执行设备端 shell 命令（0x0110）
+    Sh {
+        /// 命令内容，例如 "df -h"
+        command: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LaserCmd {
+    /// 查询实时状态
+    Status,
+    /// 打开激光器
+    Open,
+    /// 关闭激光器
+    Close,
+    /// 设置工作模式：0 内触发 / 1 外触发
+    Mode { value: u8 },
+    /// 设置电流（mA）
+    Current { ma: u32 },
+    /// 设置重频（Hz）
+    Freq { hz: u32 },
+}
+
+#[derive(Subcommand)]
+enum MotorCmd {
+    /// 读取实时位置与速度
+    Status,
+    /// 初始化
+    Init,
+    /// 以指定速度运行（r/s）
+    Run { speed: i32 },
+    /// 停止
+    Stop,
+    /// 移动到绝对位置（编码器步数）
+    Move { position: i32 },
+    /// 开始回零，默认方法 34
+    Home {
+        #[arg(default_value_t = 34)]
+        method: i32,
+    },
+    /// 停止回零
+    HomeStop,
+}
+
+#[derive(Subcommand)]
+enum CaptureCmd {
+    /// 读取设备当前采集参数
+    Show,
+    /// 下发采集参数（至少指定一项）
+    Set {
+        /// 采样长度（点）
+        #[arg(long)]
+        len: Option<u32>,
+        /// 抽样率
+        #[arg(long)]
+        coe: Option<u32>,
+        /// 第一段起点
+        #[arg(long)]
+        first_pos: Option<u32>,
+        /// 第一段长度
+        #[arg(long)]
+        first_len: Option<u32>,
+        /// 第二段搜索起点
+        #[arg(long)]
+        second_pos: Option<u32>,
+        /// 第二段长度
+        #[arg(long)]
+        second_len: Option<u32>,
+        /// 和阈值
+        #[arg(long)]
+        sum_level: Option<u32>,
+        /// 值阈值
+        #[arg(long)]
+        min_level: Option<u32>,
+    },
+    /// 开始采集
+    Start,
+    /// 停止采集
+    Stop,
+}
+
+#[tokio::main]
+async fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => {}
+        Err((code, msg)) => {
+            eprintln!("错误: {msg}");
+            std::process::exit(code);
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), (i32, String)> {
+    let config = load_config(cli.config.as_ref());
+    let session = DeviceSession::bind(&config)
+        .await
+        .map_err(|e| (EXIT_PORT_BUSY, e))?;
+
+    // discover 不需要目标设备
+    if let Command::Discover = cli.command {
+        // 显式指定 --ip 时不再广播
+        let devices = match cli.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ip) => vec![uav_device::session::DiscoveredDevice {
+                ip: ip.to_string(),
+                port: config.basic.remote_port,
+            }],
+            None => session
+                .discover(config.basic.broadcast_search, &config.basic.device_ip)
+                .await
+                .map_err(|e| (EXIT_FAIL, e))?,
+        };
+        if devices.is_empty() {
+            return Err((EXIT_NO_DEVICE, "未发现设备".into()));
+        }
+        print_devices(&devices, cli.json);
+        return Ok(());
+    }
+
+    let ip = resolve_ip(cli.ip, &config, &session).await?;
+    let json = cli.json;
+
+    match cli.command {
+        Command::Discover => unreachable!(),
+        Command::Status { watch } => {
+            if watch {
+                watch_status(&session, &ip, json).await
+            } else {
+                let status = session
+                    .read_status(&ip, 3000)
+                    .await
+                    .map_err(|e| (EXIT_FAIL, e))?;
+                print_status(&ip, &status, json);
+                Ok(())
+            }
+        }
+        Command::Laser { action } => {
+            let laser_type = config.radar.laser_type.trim().to_string();
+            if !matches!(laser_type.as_str(), "nanjing_20k" | "connet_20k") {
+                return Err((
+                    EXIT_FAIL,
+                    format!(
+                        "激光器类型 {laser_type:?} 暂不支持 CLI（仅支持 nanjing_20k / connet_20k）"
+                    ),
+                ));
+            }
+
+            let (action, danger, desc) = match action {
+                LaserCmd::Status => (LaserAction::Status, false, "查询激光器状态"),
+                LaserCmd::Open => (LaserAction::Open, true, "打开激光器"),
+                LaserCmd::Close => (LaserAction::Close, true, "关闭激光器"),
+                LaserCmd::Mode { value } => (LaserAction::Mode(value), true, "设置激光器模式"),
+                LaserCmd::Current { ma } => (LaserAction::Current(ma), true, "设置激光器电流"),
+                LaserCmd::Freq { hz } => (LaserAction::Freq(hz), true, "设置激光器重频"),
+            };
+            if danger {
+                confirm(cli.yes, desc)?;
+            }
+
+            let status = session
+                .laser(&ip, action)
+                .await
+                .map_err(|e| (EXIT_FAIL, e))?;
+            match status {
+                Some(s) => print_laser(&s, json),
+                None => println!("{desc}：完成"),
+            }
+            Ok(())
+        }
+        Command::Motor { action } => {
+            let (action, danger, desc) = match action {
+                MotorCmd::Status => (MotorAction::Read, false, "读取电机状态"),
+                MotorCmd::Init => (MotorAction::Init, true, "初始化电机"),
+                MotorCmd::Run { speed } => (MotorAction::Run(speed), true, "启动电机"),
+                MotorCmd::Stop => (MotorAction::Stop, true, "停止电机"),
+                MotorCmd::Move { position } => (MotorAction::MoveTo(position), true, "移动电机"),
+                MotorCmd::Home { method } => (MotorAction::Home(method), true, "开始回零"),
+                MotorCmd::HomeStop => (MotorAction::HomeStop, true, "停止回零"),
+            };
+            if danger {
+                confirm(cli.yes, desc)?;
+            }
+
+            let state = session
+                .motor(&ip, action)
+                .await
+                .map_err(|e| (EXIT_FAIL, e))?;
+            match state {
+                Some(s) => {
+                    if json {
+                        print_json(&s)?;
+                    } else {
+                        println!("位置     {}", s.position);
+                        println!("速度     {:.3} r/s", s.velocity);
+                    }
+                }
+                None => println!("{desc}：完成"),
+            }
+            Ok(())
+        }
+        Command::Capture { action } => match action {
+            CaptureCmd::Show => {
+                let status = session
+                    .read_status(&ip, 3000)
+                    .await
+                    .map_err(|e| (EXIT_FAIL, e))?;
+                if json {
+                    print_json(&CaptureView::from(&status))?;
+                } else {
+                    print_capture(&status);
+                }
+                Ok(())
+            }
+            CaptureCmd::Set {
+                len,
+                coe,
+                first_pos,
+                first_len,
+                second_pos,
+                second_len,
+                sum_level,
+                min_level,
+            } => {
+                let mut sent = Vec::new();
+                // 保持顺序：抽样率 → 长度 → 两段 → 阈值
+                let mut params: Vec<(u16, &str, Option<u32>)> = vec![
+                    (0x0301, "抽样率", coe),
+                    (0x0304, "采样长度", len),
+                    (0x0305, "第一段位置", first_pos),
+                    (0x0306, "第一段长度", first_len),
+                    (0x0307, "第二段位置", second_pos),
+                    (0x0308, "第二段长度", second_len),
+                    (0x0309, "和阈值", sum_level),
+                    (0x0310, "值阈值", min_level),
+                ];
+                params.retain(|(_, _, v)| v.is_some());
+                if params.is_empty() {
+                    return Err((2, "至少指定一个参数".into()));
+                }
+
+                for (cmd, name, value) in params {
+                    let value = value.unwrap();
+                    session
+                        .send_command(&ip, cmd, value.to_be_bytes().to_vec())
+                        .await
+                        .map_err(|e| (EXIT_FAIL, format!("{name}下发失败: {e}")))?;
+                    sent.push(format!("{name}={value}"));
+                }
+                println!("已下发：{}", sent.join("，"));
+                Ok(())
+            }
+            CaptureCmd::Start => {
+                session
+                    .send_command(&ip, 0x0300, 1u32.to_be_bytes().to_vec())
+                    .await
+                    .map_err(|e| (EXIT_FAIL, e))?;
+                println!("开始采集");
+                Ok(())
+            }
+            CaptureCmd::Stop => {
+                session
+                    .send_command(&ip, 0x0300, 0u32.to_be_bytes().to_vec())
+                    .await
+                    .map_err(|e| (EXIT_FAIL, e))?;
+                println!("停止采集");
+                Ok(())
+            }
+        },
+        Command::Trigger { mode } => {
+            let mode = match mode.as_str() {
+                "inner" | "0" => 0,
+                "external" | "1" => 1,
+                "pin" | "2" => 2,
+                other => return Err((2, format!("未知触发方式 {other:?}，可选 inner/external/pin"))),
+            };
+            session
+                .set_trg_mode(&ip, mode, config.capture.pin_threshold)
+                .await
+                .map_err(|e| (EXIT_FAIL, e))?;
+            println!("触发方式已设置为：{}", mode_name(mode));
+            Ok(())
+        }
+        Command::Gps => {
+            let command = format!(
+                "if [ -d {dir} ]; then ls {dir}; else echo __UAV_GPS_NO_SD__; fi",
+                dir = shell_quote(&config.gps.dir)
+            );
+            let lines = session
+                .system_cmd(&ip, &command)
+                .await
+                .map_err(|e| (EXIT_FAIL, e))?;
+            if lines.iter().any(|l| l == "__UAV_GPS_NO_SD__") {
+                return Err((EXIT_FAIL, "设备未插入 SD 卡".into()));
+            }
+            if json {
+                print_json(&lines)?;
+            } else if lines.is_empty() {
+                println!("无文件");
+            } else {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Ok(())
+        }
+        Command::Sh { command } => {
+            let lines = session
+                .system_cmd(&ip, &command)
+                .await
+                .map_err(|e| (EXIT_FAIL, e))?;
+            if json {
+                print_json(&lines)?;
+            } else {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 状态轮询显示用（只保留关键字段）
+#[derive(serde::Serialize)]
+struct CaptureView {
+    wave_len: u32,
+    preview_coe: u32,
+    first_pos: u32,
+    first_len: u32,
+    second_pos: u32,
+    second_len: u32,
+    sum_level: u32,
+    min_level: u32,
+}
+
+impl From<&SystemStatus> for CaptureView {
+    fn from(s: &SystemStatus) -> Self {
+        Self {
+            wave_len: s.wave_len,
+            preview_coe: s.preview_coe,
+            first_pos: s.first_pos,
+            first_len: s.first_len,
+            second_pos: s.second_pos,
+            second_len: s.second_len,
+            sum_level: s.sum_level,
+            min_level: s.min_level,
+        }
+    }
+}
+
+fn load_config(path: Option<&PathBuf>) -> AppConfig {
+    let path = path
+        .cloned()
+        .unwrap_or_else(|| uav_device::config::app_dir().join("config.toml"));
+    if !path.exists() {
+        log::warn!("配置文件不存在，使用默认配置: {}", path.display());
+        return AppConfig::default();
+    }
+    match AppConfig::load(&path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("警告: 读取 {} 失败，使用默认配置: {e}", path.display());
+            AppConfig::default()
+        }
+    }
+}
+
+async fn resolve_ip(
+    cli_ip: Option<String>,
+    config: &AppConfig,
+    session: &DeviceSession,
+) -> Result<String, (i32, String)> {
+    if let Some(ip) = cli_ip.filter(|s| !s.trim().is_empty()) {
+        return Ok(ip.trim().to_string());
+    }
+    if !config.basic.broadcast_search && !config.basic.device_ip.trim().is_empty() {
+        return Ok(config.basic.device_ip.trim().to_string());
+    }
+
+    let devices = session
+        .discover(true, "")
+        .await
+        .map_err(|e| (EXIT_FAIL, e))?;
+    match devices.len() {
+        0 => Err((EXIT_NO_DEVICE, "未发现设备，请用 --ip 指定".into())),
+        1 => Ok(devices[0].ip.clone()),
+        _ => {
+            let list = devices
+                .iter()
+                .map(|d| format!("  {}", d.ip))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err((
+                EXIT_NO_DEVICE,
+                format!("发现多台设备，请用 --ip 指定其中一台：\n{list}"),
+            ))
+        }
+    }
+}
+
+async fn watch_status(
+    session: &DeviceSession,
+    ip: &str,
+    json: bool,
+) -> Result<(), (i32, String)> {
+    if json {
+        return Err((2, "--json 不支持与 --watch 同时使用".into()));
+    }
+
+    session
+        .set_status_stream(ip, true)
+        .await
+        .map_err(|e| (EXIT_FAIL, e))?;
+    let mut rx = session.subscribe();
+    let target_ip = ip.trim().to_string();
+
+    println!("正在监听 {ip} 的状态，Ctrl-C 退出");
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await {
+            Ok(Ok((frame, addr))) if frame.cmd == 0x0102 && addr.ip().to_string() == target_ip => {
+                if let Ok(status) = SystemStatus::parse(&frame.data) {
+                    // 回到顶部重绘，避免整屏刷屏
+                    print!("\x1b[{}A", STATUS_LINES);
+                    print_status(ip, &status, false);
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) => break,
+            Err(_) => {
+                eprintln!("超过 3 秒未收到状态，设备可能已断开");
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+const STATUS_LINES: usize = 11;
+
+fn print_status(ip: &str, s: &SystemStatus, json: bool) {
+    if json {
+        let _ = print_json(s);
+        return;
+    }
+
+    let uptime = format!(
+        "{:02}:{:02}:{:02}",
+        s.uptime / 3600,
+        (s.uptime % 3600) / 60,
+        s.uptime % 60
+    );
+    let gps = if s.gps_latitude == 0.0 && s.gps_longitude == 0.0 {
+        "未定位".to_string()
+    } else {
+        format!(
+            "{:.6}, {:.6}  高度 {:.1} m",
+            s.gps_latitude, s.gps_longitude, s.gps_altitude
+        )
+    };
+
+    println!("{} {}", pad("设备", 10), ip);
+    println!(
+        "{} PS {} / PL {}",
+        pad("版本", 10),
+        if s.ps_version.is_empty() { "-" } else { &s.ps_version },
+        if s.pl_version.is_empty() { "-" } else { &s.pl_version }
+    );
+    println!("{} {}", pad("运行时间", 10), uptime);
+    println!(
+        "{} {}  抽样 {}  长度 {}",
+        pad("采集", 10),
+        on_off(s.preview_enable),
+        s.preview_coe,
+        s.wave_len
+    );
+    println!(
+        "{} {}  {:.1} Hz  PPS {:.1} Hz",
+        pad("触发", 10),
+        mode_name(s.trg_mode),
+        s.trg_cycle,
+        s.pps_cycle
+    );
+    println!("{} {:.1} °C", pad("板载温度", 10), s.i2c_temp);
+    println!("{} {:.1} RPM", pad("电机", 10), s.motor_speed);
+    println!(
+        "{} {}  SATA {}  {:.1} GB",
+        pad("存储", 10),
+        on_off(s.ssd_store_enable),
+        if s.sata_dev_identify_done == 1 { "已连接" } else { "未连接" },
+        s.sata_dev_tot_sec_num as f64 * 512.0 / 1024f64.powi(3)
+    );
+    println!("{} {}", pad("GPS", 10), gps);
+    println!(
+        "{} 第一段 {}+{}  第二段 {}+{}  阈值 {}/{}",
+        pad("两段", 10),
+        s.first_pos,
+        s.first_len,
+        s.second_pos,
+        s.second_len,
+        s.sum_level,
+        s.min_level
+    );
+    println!(
+        "{} 0x{:08x} 0x{:08x} 0x{:08x} 0x{:08x}",
+        pad("状态位", 10),
+        s.sys_status0,
+        s.sys_status1,
+        s.sys_status2,
+        s.sys_status3
+    );
+}
+
+fn print_capture(s: &SystemStatus) {
+    println!("{} {}", pad("采样长度", 12), s.wave_len);
+    println!("{} {}", pad("抽样率", 12), s.preview_coe);
+    println!("{} {}", pad("第一段位置", 12), s.first_pos);
+    println!("{} {}", pad("第一段长度", 12), s.first_len);
+    println!("{} {}", pad("第二段位置", 12), s.second_pos);
+    println!("{} {}", pad("第二段长度", 12), s.second_len);
+    println!("{} {}", pad("和阈值", 12), s.sum_level);
+    println!("{} {}", pad("值阈值", 12), s.min_level);
+}
+
+fn print_devices(devices: &[uav_device::session::DiscoveredDevice], json: bool) {
+    if json {
+        let _ = print_json(&devices);
+        return;
+    }
+    println!("{:<16} {:<8}", "IP", "端口");
+    for d in devices {
+        println!("{:<16} {:<8}", d.ip, d.port);
+    }
+}
+
+fn print_laser(s: &uav_device::nanjing_20k::LaserStatus, json: bool) {
+    if json {
+        let _ = print_json(s);
+        return;
+    }
+    println!("{}{}", pad("开关", 10), if s.status == 0 { "关闭" } else { "开启" });
+    println!("{}0x{:02x}", pad("错误码", 10), s.error_code);
+    println!("{}{:.1} °C", pad("箱体温度", 10), s.box_temp);
+    println!("{}{:.1} °C", pad("泵浦1温度", 10), s.pump1_temp);
+    println!("{}{:.1} °C", pad("泵浦2温度", 10), s.pump2_temp);
+    println!("{}{} mA", pad("泵浦1电流", 10), s.pump1_current);
+    println!("{}{} mA", pad("泵浦2电流", 10), s.pump2_current);
+    println!("{}{} mW", pad("输出功率", 10), s.export_power);
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<(), (i32, String)> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| (EXIT_FAIL, format!("JSON 序列化失败: {e}")))?;
+    println!("{text}");
+    Ok(())
+}
+
+fn confirm(yes: bool, action: &str) -> Result<(), (i32, String)> {
+    if yes {
+        return Ok(());
+    }
+    eprint!("即将{action}，确认？[y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut input = String::new();
+    std::io::stdin()
+        .read_line(&mut input)
+        .map_err(|e| (EXIT_FAIL, format!("读取确认失败: {e}")))?;
+    if matches!(input.trim(), "y" | "Y" | "yes" | "YES") {
+        Ok(())
+    } else {
+        Err((EXIT_FAIL, "已取消".into()))
+    }
+}
+
+fn on_off(v: u32) -> &'static str {
+    if v == 0 { "OFF" } else { "ON " }
+}
+
+fn mode_name(mode: u32) -> &'static str {
+    match mode {
+        0 => "内触发",
+        1 => "外触发",
+        2 => "PIN 触发",
+        _ => "未知",
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// 显示宽度（中文按 2 列计算）
+fn display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| if (c as u32) >= 0x2e80 { 2 } else { 1 })
+        .sum()
+}
+
+fn pad(s: &str, width: usize) -> String {
+    let w = display_width(s);
+    format!("{}{}", s, " ".repeat(width.saturating_sub(w)))
+}

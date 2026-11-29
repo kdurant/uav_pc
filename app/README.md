@@ -11,6 +11,7 @@
 - **设备电源**：远程重启（约 25 秒）与关机（约 15 秒），弹窗确认并显示倒计时
 - **实时数据折线图**：Canvas 自绘高性能折线图（100Hz / 4000 数据点）
 - **设备控制**：激光器、采集参数、电机、存储等控制功能
+- **命令行工具**：`uav` CLI 提供设备状态查询与控制的脚本化接口，见 `crates/uav-cli/README.md`
 - **SSD / SD 卡文件**：SSD 通过 TCP 下载；SD 卡 GPS 文件通过 SFTP 列出并下载
 
 ## 开发
@@ -36,8 +37,11 @@ npm run tauri build
 # 仅类型检查
 npx vue-tsc --noEmit
 
-# Rust 测试
-cd src-tauri && cargo test
+# Rust 测试（在仓库根目录）
+cargo test
+
+# 构建命令行工具（在仓库根目录）
+cargo build --release -p uav-cli
 ```
 
 ## 配置文件

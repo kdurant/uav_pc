@@ -5,20 +5,15 @@ use std::time::{Duration, Instant};
 use tauri::Emitter;
 use tauri::Manager;
 use tokio::sync::{broadcast, Mutex};
+use uav_device::{config, status};
 
 mod commands;
-mod config;
 mod device_sftp;
-mod nanjing_20k;
 mod nanjing_5k;
-mod motor;
-mod network;
 mod nocodb;
 mod pointcloud;
 mod preview;
-mod protocol;
 mod replay;
-mod status;
 
 /// 预览推送间隔的允许范围（ms）
 pub(crate) const PREVIEW_REFRESH_MIN_MS: u64 = 10;
@@ -30,7 +25,7 @@ pub(crate) static PREVIEW_REFRESH_MS: AtomicU64 = AtomicU64::new(50);
 /// 后台 UDP 监听任务：唯一 socket 消费者，将所有帧分发到 broadcast channel
 async fn background_udp_listener(
     app: tauri::AppHandle,
-    frame_tx: broadcast::Sender<(crate::protocol::Frame, std::net::SocketAddr)>,
+    frame_tx: broadcast::Sender<(uav_device::protocol::Frame, std::net::SocketAddr)>,
 ) {
     // 等待网络初始化：网络在首个命令下发时创建，可能晚于窗口加载，
     // 因此一直等待（此前限制 10 秒会在前端加载慢时放弃，导致收不到状态帧）
@@ -150,7 +145,7 @@ pub fn run() {
         .expect("Failed to load or create config.toml");
     log::info!("Using config file: {}", config_path.display());
 
-    let (frame_tx, _) = broadcast::channel::<(crate::protocol::Frame, std::net::SocketAddr)>(256);
+    let (frame_tx, _) = broadcast::channel::<(uav_device::protocol::Frame, std::net::SocketAddr)>(256);
     let frame_tx_setup = frame_tx.clone();
 
     tauri::Builder::default()
