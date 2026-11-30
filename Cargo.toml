@@ -1,0 +1,3 @@
+[workspace]
+members = ["app/src-tauri", "crates/uav-device", "crates/uav-cli"]
+resolver = "2"
