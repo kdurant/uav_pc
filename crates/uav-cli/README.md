@@ -7,10 +7,19 @@ UAV 采集卡现场调试命令行工具。与上位机 GUI 共用 `uav-device` 
 ```bash
 # 在仓库根目录
 cargo build --release -p uav-cli
+# 或
+just build-cli
+
 # 产物：target/release/uav（Windows 为 uav.exe）
 ```
 
 `uav` 与 `uav-pc`（GUI）可以放在同一目录，共用同目录下的 `config.toml`。
+
+## 配置文件
+
+- 缺省读取可执行文件同目录的 `config.toml`
+- 文件不存在时自动生成一份默认配置（与 GUI 行为一致）
+- 可用 `--config <FILE>` 指定其他路径
 
 ## 与 GUI 的关系
 
@@ -23,66 +32,190 @@ cargo build --release -p uav-cli
 
 优先级：`--ip` > `config.toml` 的 `[basic].device_ip`（`broadcast_search = false` 时）> 广播发现。
 
+例外：`uav discover` **总是广播搜索**，不受 `broadcast_search` 影响；显式指定 `--ip` 时直接回显，不广播。
+
 广播发现到多台设备时会列出全部并要求用 `--ip` 指定，不会自动挑选。
 
-## 常用命令
+## 全局选项
+
+| 选项              | 说明                                                   |
+| ----------------- | ------------------------------------------------------ |
+| `--ip <IP>`       | 设备 IP，覆盖配置文件与广播发现                        |
+| `--config <FILE>` | 配置文件路径                                           |
+| `--json`          | 输出 JSON，便于脚本处理；不支持与 `status -w` 同时使用 |
+| `-y, --yes`       | 跳过危险操作的 `y` 确认                                |
+
+所有子命令都接受以上全局选项，可放在子命令前或后。
+
+## 命令一览
+
+| 命令           | 说明                            |
+| -------------- | ------------------------------- |
+| `uav discover` | 广播搜索设备                    |
+| `uav status`   | 读取一次设备状态，`-w` 持续刷新 |
+| `uav laser`    | 激光器控制                      |
+| `uav motor`    | 电机控制                        |
+| `uav capture`  | 采集参数与采集开关              |
+| `uav trigger`  | 设置信号采集模式                |
+| `uav gps`      | 列出设备 SD 卡 GPS 文件         |
+| `uav ssd`      | 列出 SSD 已存储文件             |
+| `uav sh`       | 执行设备端 shell 命令（0x0110） |
+
+## discover
 
 ```bash
-# 发现设备
 uav discover
+uav --ip 192.168.1.10 discover   # 不广播，直接回显
+uav --json discover
+```
 
-# 读取一次状态（关键指标）
-uav status
+发送 UDP 广播（命令字 `0x0100`），列出应答的设备 IP 与端口。
 
-# 持续刷新（Ctrl-C 退出）
-uav status -w
+## status
 
-# 输出 JSON，便于脚本处理
-uav --ip 192.168.1.10 status --json
+```bash
+uav status          # 读取一次状态（关键指标）
+uav status -w       # 持续刷新，Ctrl-C 退出
+uav --json status   # 输出完整 JSON（含所有 ADC/状态位字段）
+```
 
-# 激光器（仅 nanjing_20k / connet_20k 协议）
+内容包含：版本、运行时间、采集开关与参数、触发模式与频率、板载温度、电机转速、存储与 SATA、GPS、两段提取参数、状态位。
+
+读取后会关闭设备的状态推送，避免影响下次打开 GUI。
+
+## laser
+
+仅支持 AA55 协议的 `nanjing_20k` / `connet_20k`，当前配置为其他类型时会直接拒绝。
+
+```bash
 uav laser status
 uav laser open
 uav laser close
 uav laser mode 1          # 0 内触发 / 1 外触发
-uav laser current 4300    # mA
-uav laser freq 20000      # Hz
-
-# 电机
-uav motor status
-uav motor init
-uav motor run 100         # r/s
-uav motor stop
-uav motor move 12345      # 编码器步数
-uav motor home            # 默认回零方法 34
-uav motor home-stop
-
-# 采集参数
-uav capture show
-uav capture set --len 6000 --first-pos 100 --first-len 200 \
-                --second-pos 400 --second-len 400 --sum-level 1000 --min-level 500
-uav capture start
-uav capture stop
-
-# 触发方式
-uav trigger inner | external | pin
-
-# 设备端文件与命令
-uav gps                   # GPS 数据文件列表
-uav sh "df -h"            # 执行任意 shell 命令（0x0110）
+uav laser current 4300    # 电流，0~8000 mA
+uav laser freq 20000      # 重频，1~100000 Hz
+uav --json laser status
 ```
 
-危险操作（激光器开关/电流/重频、电机动作、采集启停）默认需要输入 `y` 确认，`-y/--yes` 可跳过。
+打开激光器后会自动重新下发电流（激光器关闭会把内部电流清零）。
+
+`open` / `close` / `mode` / `current` / `freq` 属于危险操作，默认需要输入 `y` 确认。
+
+## motor
+
+通过 `0x0f00` 透传 EPOS2 电机命令。
+
+```bash
+uav motor status          # 读取实际位置与速度
+uav motor init            # 初始化（故障复位/关机/暂停/速度模式）
+uav motor run 100         # 以指定速度运行，0~3571 r/s
+uav motor stop            # 停止
+uav motor move 12345      # 绝对定位，单位编码器步数
+uav motor home            # 开始回零，默认方法 34
+uav motor home 20         # 指定回零方法，0~35
+uav motor home-stop       # 停止回零
+uav --json motor status
+```
+
+除 `status` 外都会改变设备状态，默认需要输入 `y` 确认。
+
+## capture
+
+```bash
+uav capture show
+uav capture set --len 6000 --first-pos 100 --first-len 200 \
+                --second-pos 400 --second-len 400 \
+                --sum-level 1000 --min-level 500
+uav capture start
+uav capture stop
+uav --json capture show
+```
+
+`capture set` 可只指定其中几项，但至少指定一项：
+
+| 参数               | 含义                        |
+| ------------------ | --------------------------- |
+| `--len <N>`        | 采样长度（点，1 点 = 1 ns） |
+| `--coe <N>`        | 抽样率                      |
+| `--first-pos <N>`  | 第一段起点                  |
+| `--first-len <N>`  | 第一段长度（0 表示不采集）  |
+| `--second-pos <N>` | 第二段搜索起点              |
+| `--second-len <N>` | 第二段长度（0 表示不采集）  |
+| `--sum-level <N>`  | 和阈值                      |
+| `--min-level <N>`  | 值阈值                      |
+
+`start` / `stop` 属于危险操作，默认需要输入 `y` 确认。
+
+## trigger
+
+```bash
+uav trigger inner      # 内触发：采集卡内部定时器产生触发
+uav trigger external   # 外触发：激光器同步信号触发
+uav trigger pin        # 窗口回波触发：PIN 通道阈值比较触发
+```
+
+`pin` 模式会先下发 `config.toml [capture].pin_threshold` 作为触发阈值。
+
+## gps
+
+```bash
+uav gps
+uav --json gps
+```
+
+列出设备 SD 卡 GPS 目录下的文件，目录取自 `config.toml [gps].dir`。未插入 SD 卡时返回错误。
+
+## ssd
+
+```bash
+uav ssd
+uav --json ssd
+```
+
+扫描设备 SSD 文件表，列出已存储的数据文件（文件名、起止扇区、大小），并显示数据区末尾扇区。
+
+- 文件表位于 SSD 前 2048 个扇区，数据区从 8192 扇区开始
+- 设备正在存储或 SATA 未就绪时无法读取
+
+输出示例：
+
+```
+槽位  文件名                                起始扇区      结束扇区        大小
+   1  uav_20261128_200152                       8192        325632    155.0 MB
+   2  uav_20261128_200203                     325632        684032    175.0 MB
+
+共 2 个文件，数据区末尾扇区 684032
+```
+
+JSON 字段：`files[]`（`slot`、`name`、`start_lba`、`end_lba`、`size_bytes`）与 `max_end_lba`。
+
+## sh
+
+```bash
+uav sh "df -h"
+uav sh "dmesg | tail -40"
+uav sh "ps aux | head"
+uav sh "cat /proc/loadavg"
+uav --json sh "ls /home/root"
+```
+
+通过 `0x0110` 在设备端执行 shell 命令，设备逐行返回输出。
+
+注意：
+
+- 单条命令最长等待 3 秒，超出会被截断
+- 每条命令都是新的 shell，`cd` 不会保留
+- 输出较大时建议加 `| head` 限制
 
 ## 退出码
 
-| 码 | 含义 |
-|---|---|
-| 0 | 成功 |
-| 1 | 运行失败（设备无应答、超时、命令被拒绝等） |
-| 2 | 参数错误 |
-| 4 | 未发现设备 / 多台设备未指定 `--ip` |
-| 5 | 本地端口绑定失败（GUI 正在运行或 `local_ip` 不是本机地址） |
+| 码 | 含义                                                       |
+| -- | ---------------------------------------------------------- |
+| 0  | 成功                                                       |
+| 1  | 运行失败（设备无应答、超时、命令被拒绝等）                 |
+| 2  | 参数错误                                                   |
+| 4  | 未发现设备 / 多台设备未指定 `--ip`                         |
+| 5  | 本地端口绑定失败（GUI 正在运行或 `local_ip` 不是本机地址） |
 
 ## 日志
 

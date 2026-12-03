@@ -15,10 +15,12 @@ pub mod nanjing_20k;
 pub mod network;
 pub mod protocol;
 pub mod session;
+pub mod ssd;
 pub mod status;
 
 pub use config::AppConfig;
 pub use network::UdpNetwork;
 pub use protocol::{DestAddr, Frame, SourceAddr};
 pub use session::{DeviceSession, DiscoveredDevice, LaserAction, MotorAction};
+pub use ssd::{SsdDirectory, SsdFile};
 pub use status::SystemStatus;

@@ -130,6 +130,13 @@ enum Command {
     )]
     Gps,
 
+    /// 列出 SSD 已存储文件
+    #[command(
+        long_about = "扫描设备 SSD 文件表，列出已存储的数据文件（文件名、起止扇区、大小）。\n\n文件表位于 SSD 前 2048 个扇区，数据区从 8192 扇区开始。\n设备正在存储或 SATA 未就绪时无法读取。",
+        after_help = "示例：\n  uav ssd\n  uav --json ssd"
+    )]
+    Ssd,
+
     /// 执行设备端 shell 命令（0x0110）
     #[command(
         long_about = "通过 0x0110 在设备端执行 shell 命令，设备逐行返回输出。\n\n注意：\n- 单条命令最长等待 3 秒，超出会被截断\n- 每条命令都是新的 shell，cd 不会保留\n- 输出较大时建议加 | head 限制",
@@ -324,7 +331,20 @@ async fn run(cli: Cli) -> Result<(), (i32, String)> {
                 .map_err(|e| (EXIT_FAIL, e))?;
             match status {
                 Some(s) => print_laser(&s, json),
-                None => println!("{desc}：完成"),
+                None => {
+                    println!("{desc}：完成");
+                    if matches!(action, LaserAction::Open) {
+                        // 与 GUI 一致：开光后重新下发配置电流（关光会把内部电流清零）
+                        let ma = config.laser.current_ma;
+                        if ma > 0 {
+                            session
+                                .laser(&ip, LaserAction::Current(ma))
+                                .await
+                                .map_err(|e| (EXIT_FAIL, format!("重新下发电流失败: {e}")))?;
+                            println!("已重新下发电流：{ma} mA");
+                        }
+                    }
+                }
             }
             Ok(())
         }
@@ -461,6 +481,44 @@ async fn run(cli: Cli) -> Result<(), (i32, String)> {
                 for line in lines {
                     println!("{line}");
                 }
+            }
+            Ok(())
+        }
+        Command::Ssd => {
+            let dir = session
+                .list_ssd_files(&ip)
+                .await
+                .map_err(|e| (EXIT_FAIL, e))?;
+            if json {
+                print_json(&dir)?;
+                return Ok(());
+            }
+            if dir.files.is_empty() {
+                println!("无文件");
+            } else {
+                println!(
+                    "{}  {}  {}  {}  {}",
+                    pad("槽位", 4),
+                    pad("文件名", 32),
+                    pad_left("起始扇区", 12),
+                    pad_left("结束扇区", 12),
+                    pad_left("大小", 10)
+                );
+                for f in &dir.files {
+                    println!(
+                        "{:>4}  {}  {:>12}  {:>12}  {:>10}",
+                        f.slot,
+                        pad(&f.name, 32),
+                        f.start_lba,
+                        f.end_lba,
+                        format_size(f.size_bytes)
+                    );
+                }
+                println!(
+                    "\n共 {} 个文件，数据区末尾扇区 {}",
+                    dir.files.len(),
+                    dir.max_end_lba
+                );
             }
             Ok(())
         }
@@ -763,4 +821,21 @@ fn display_width(s: &str) -> usize {
 fn pad(s: &str, width: usize) -> String {
     let w = display_width(s);
     format!("{}{}", s, " ".repeat(width.saturating_sub(w)))
+}
+
+fn pad_left(s: &str, width: usize) -> String {
+    let w = display_width(s);
+    format!("{}{}", " ".repeat(width.saturating_sub(w)), s)
+}
+
+/// 字节数转换为易读大小
+fn format_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.1} MB", b / MB)
+    }
 }
