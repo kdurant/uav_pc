@@ -66,7 +66,7 @@ struct Cli {
 enum Command {
     /// 广播搜索设备
     #[command(
-        long_about = "广播搜索局域网内的采集卡。\n\n- config.toml 中 broadcast_search = false 时直接返回 [basic].device_ip，不广播\n- 指定 --ip 时不广播，直接回显该地址\n- 超时约 1.5 秒，未找到时退出码为 4",
+        long_about = "广播搜索局域网内的采集卡。\n\n- 总是发送 UDP 广播，不受 config.toml 中 broadcast_search 影响\n- 指定 --ip 时不广播，直接回显该地址\n- 超时约 1.5 秒，未找到时退出码为 4",
         after_help = "示例：\n  uav discover\n  uav --ip 192.168.1.10 discover"
     )]
     Discover,
@@ -260,14 +260,14 @@ async fn run(cli: Cli) -> Result<(), (i32, String)> {
 
     // discover 不需要目标设备
     if let Command::Discover = cli.command {
-        // 显式指定 --ip 时不再广播
+        // 显式指定 --ip 时不再广播；否则总是广播搜索，忽略 broadcast_search
         let devices = match cli.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(ip) => vec![uav_device::session::DiscoveredDevice {
                 ip: ip.to_string(),
                 port: config.basic.remote_port,
             }],
             None => session
-                .discover(config.basic.broadcast_search, &config.basic.device_ip)
+                .discover(true, "")
                 .await
                 .map_err(|e| (EXIT_FAIL, e))?,
         };
