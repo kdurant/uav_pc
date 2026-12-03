@@ -8,3 +8,6 @@ document_remote:
 
 host-run:
     cd app && npm run tauri dev
+
+build-cli:
+    cargo build --release -p uav-cli

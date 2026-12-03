@@ -513,14 +513,17 @@ fn load_config(path: Option<&PathBuf>) -> AppConfig {
     let path = path
         .cloned()
         .unwrap_or_else(|| uav_device::config::app_dir().join("config.toml"));
-    if !path.exists() {
-        log::warn!("配置文件不存在，使用默认配置: {}", path.display());
-        return AppConfig::default();
-    }
-    match AppConfig::load(&path) {
-        Ok(cfg) => cfg,
+    // 与 GUI 一致：文件不存在时生成一份默认 config.toml，而不是只用内存默认值
+    match AppConfig::load_or_create(&path) {
+        Ok(cfg) => {
+            log::info!("使用配置文件: {}", path.display());
+            cfg
+        }
         Err(e) => {
-            eprintln!("警告: 读取 {} 失败，使用默认配置: {e}", path.display());
+            eprintln!(
+                "警告: 读取或创建 {} 失败，使用默认配置: {e}",
+                path.display()
+            );
             AppConfig::default()
         }
     }
