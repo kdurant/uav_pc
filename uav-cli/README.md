@@ -58,7 +58,7 @@ just build-cli
 | `uav capture`  | 采集参数与采集开关              |
 | `uav trigger`  | 设置信号采集模式                |
 | `uav gps`      | 列出设备 SD 卡 GPS 文件         |
-| `uav ssd`      | 列出 SSD 已存储文件             |
+| `uav ssd`      | SSD 文件列表；`read` 子命令把扇区数据导出为文件 |
 | `uav sh`       | 执行设备端 shell 命令（0x0110） |
 
 ## discover
@@ -167,6 +167,8 @@ uav --json gps
 
 ## ssd
 
+### 列出已存储文件
+
 ```bash
 uav ssd
 uav --json ssd
@@ -188,6 +190,27 @@ uav --json ssd
 ```
 
 JSON 字段：`files[]`（`slot`、`name`、`start_lba`、`end_lba`、`size_bytes`）与 `max_end_lba`。
+
+### 读取扇区到文件
+
+```bash
+# 读取第 0~15 扇区（共 16 个扇区），保存为 ssd_lba0_16s.bin
+uav ssd read 0 16
+
+# 指定输出文件
+uav ssd read 8192 2048 -o first_mb.bin
+
+# 覆盖已存在的文件
+uav ssd read 0 16 -o file_table.bin --force
+```
+
+- `START`：起始扇区，`COUNT`：扇区数量（512 字节/扇区）
+- 通过 TCP DMA（0x0401）读取，分块大小取自 `config.toml [ssd].chunk_mb`（1/2/4 MB）
+- 输出为原始二进制，按 LBA 升序拼接，不包含任何文件头
+- 缺省文件名：`ssd_lba<START>_<COUNT>s.bin`
+- 先写入 `<FILE>.part`，成功后再重命名；失败会删除临时文件
+- 进度输出到 stderr，最终结果输出到 stdout；`--json` 时输出路径、扇区范围、字节数与耗时
+- 读取前会检查设备状态：正在存储或 SATA 未就绪时拒绝执行
 
 ## sh
 

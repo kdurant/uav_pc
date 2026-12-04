@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use uav_device::config::AppConfig;
 use uav_device::session::{DeviceSession, LaserAction, MotorAction};
+use uav_device::ssd::SSD_SECTOR_SIZE;
 use uav_device::status::SystemStatus;
 
 const EXIT_FAIL: i32 = 1;
@@ -130,12 +131,15 @@ enum Command {
     )]
     Gps,
 
-    /// 列出 SSD 已存储文件
+    /// SSD 文件与扇区操作
     #[command(
-        long_about = "扫描设备 SSD 文件表，列出已存储的数据文件（文件名、起止扇区、大小）。\n\n文件表位于 SSD 前 2048 个扇区，数据区从 8192 扇区开始。\n设备正在存储或 SATA 未就绪时无法读取。",
-        after_help = "示例：\n  uav ssd\n  uav --json ssd"
+        long_about = "SSD 文件与扇区操作。\n\n不带子命令时扫描文件表，列出已存储的数据文件；\nread 子命令按扇区把原始数据保存为二进制文件。",
+        after_help = "示例：\n  uav ssd\n  uav --json ssd\n  uav ssd read 0 16\n  uav ssd read 8192 2048 -o first_mb.bin"
     )]
-    Ssd,
+    Ssd {
+        #[command(subcommand)]
+        action: Option<SsdCmd>,
+    },
 
     /// 执行设备端 shell 命令（0x0110）
     #[command(
@@ -243,6 +247,29 @@ enum CaptureCmd {
     Start,
     /// 停止采集
     Stop,
+}
+
+#[derive(Subcommand)]
+enum SsdCmd {
+    /// 读取扇区数据到文件
+    #[command(
+        long_about = "通过 TCP DMA（0x0401）读取设备 SSD 的连续扇区，按 512 字节/扇区原样保存为二进制文件。\n\nSTART 为起始扇区，COUNT 为扇区数量，例如 read 0 16 读取第 0~15 扇区。\n读取前会检查设备状态：正在存储或 SATA 未就绪时拒绝执行。\n分块大小取自 config.toml [ssd].chunk_mb（1/2/4 MB）。",
+        after_help = "示例：\n  uav ssd read 0 16\n  uav ssd read 0 16 -o file_table.bin\n  uav ssd read 8192 2048 -o first_mb.bin --force"
+    )]
+    Read {
+        /// 起始扇区
+        #[arg(value_name = "START")]
+        start: u64,
+        /// 扇区数量（512 字节/扇区）
+        #[arg(value_name = "COUNT")]
+        count: u64,
+        /// 输出文件；缺省为 ssd_lba<START>_<COUNT>s.bin
+        #[arg(short, long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// 覆盖已存在的输出文件
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[tokio::main]
@@ -484,44 +511,159 @@ async fn run(cli: Cli) -> Result<(), (i32, String)> {
             }
             Ok(())
         }
-        Command::Ssd => {
-            let dir = session
-                .list_ssd_files(&ip)
-                .await
-                .map_err(|e| (EXIT_FAIL, e))?;
-            if json {
-                print_json(&dir)?;
-                return Ok(());
-            }
-            if dir.files.is_empty() {
-                println!("无文件");
-            } else {
-                println!(
-                    "{}  {}  {}  {}  {}",
-                    pad("槽位", 4),
-                    pad("文件名", 32),
-                    pad_left("起始扇区", 12),
-                    pad_left("结束扇区", 12),
-                    pad_left("大小", 10)
-                );
-                for f in &dir.files {
+        Command::Ssd { action } => match action {
+            None => {
+                let dir = session
+                    .list_ssd_files(&ip)
+                    .await
+                    .map_err(|e| (EXIT_FAIL, e))?;
+                if json {
+                    print_json(&dir)?;
+                    return Ok(());
+                }
+                if dir.files.is_empty() {
+                    println!("无文件");
+                } else {
                     println!(
-                        "{:>4}  {}  {:>12}  {:>12}  {:>10}",
-                        f.slot,
-                        pad(&f.name, 32),
-                        f.start_lba,
-                        f.end_lba,
-                        format_size(f.size_bytes)
+                        "{}  {}  {}  {}  {}",
+                        pad("槽位", 4),
+                        pad("文件名", 32),
+                        pad_left("起始扇区", 12),
+                        pad_left("结束扇区", 12),
+                        pad_left("大小", 10)
+                    );
+                    for f in &dir.files {
+                        println!(
+                            "{:>4}  {}  {:>12}  {:>12}  {:>10}",
+                            f.slot,
+                            pad(&f.name, 32),
+                            f.start_lba,
+                            f.end_lba,
+                            format_size(f.size_bytes)
+                        );
+                    }
+                    println!(
+                        "\n共 {} 个文件，数据区末尾扇区 {}",
+                        dir.files.len(),
+                        dir.max_end_lba
                     );
                 }
-                println!(
-                    "\n共 {} 个文件，数据区末尾扇区 {}",
-                    dir.files.len(),
-                    dir.max_end_lba
-                );
+                Ok(())
             }
-            Ok(())
-        }
+            Some(SsdCmd::Read {
+                start,
+                count,
+                out,
+                force,
+            }) => {
+                let chunk_sectors = ssd_chunk_sectors(config.ssd.chunk_mb)?;
+                let path =
+                    out.unwrap_or_else(|| PathBuf::from(default_ssd_dump_name(start, count)));
+                if path.exists() && !force {
+                    return Err((
+                        EXIT_FAIL,
+                        format!(
+                            "输出文件已存在：{}（使用 --force 覆盖）",
+                            path.display()
+                        ),
+                    ));
+                }
+
+                let part_path = part_path_for(&path);
+                let mut file = std::fs::File::create(&part_path).map_err(|e| {
+                    (
+                        EXIT_FAIL,
+                        format!("创建文件失败（{}）: {e}", part_path.display()),
+                    )
+                })?;
+
+                let total_bytes = count.saturating_mul(SSD_SECTOR_SIZE);
+                // 传输计时从第一块数据到达开始，排除设备状态查询与 TCP 建连时间
+                let mut transfer_start: Option<std::time::Instant> = None;
+                let mut last_report: Option<std::time::Instant> = None;
+
+                let result = session
+                    .read_ssd_range(&ip, start, count, chunk_sectors, |done, buf| {
+                        file.write_all(buf)
+                            .map_err(|e| format!("写入文件失败: {e}"))?;
+                        let started =
+                            *transfer_start.get_or_insert_with(std::time::Instant::now);
+                        let done_bytes = done * SSD_SECTOR_SIZE + buf.len() as u64;
+                        if last_report.map_or(true, |t| {
+                            t.elapsed().as_millis() >= 200
+                        }) || done_bytes >= total_bytes
+                        {
+                            let pct = if total_bytes > 0 {
+                                done_bytes as f64 * 100.0 / total_bytes as f64
+                            } else {
+                                100.0
+                            };
+                            let secs = started.elapsed().as_secs_f64();
+                            // 传输时间太短时速度没有参考意义，留空
+                            let speed = if secs >= 0.05 {
+                                format!("  {}", format_speed(done_bytes as f64 / secs))
+                            } else {
+                                String::new()
+                            };
+                            eprint!(
+                                "\r进度 {:5.1}%  {} / {}{}",
+                                pct,
+                                format_size(done_bytes),
+                                format_size(total_bytes),
+                                speed
+                            );
+                            let _ = std::io::stderr().flush();
+                            last_report = Some(std::time::Instant::now());
+                        }
+                        Ok(())
+                    })
+                    .await;
+                eprintln!();
+
+                match result {
+                    Ok(_) => {
+                        file.flush()
+                            .map_err(|e| (EXIT_FAIL, format!("刷新文件失败: {e}")))?;
+                        drop(file);
+                        std::fs::rename(&part_path, &path).map_err(|e| {
+                            (
+                                EXIT_FAIL,
+                                format!("重命名输出文件失败（{}）: {e}", path.display()),
+                            )
+                        })?;
+
+                        let elapsed = transfer_start
+                            .map(|t| t.elapsed().as_secs_f64())
+                            .unwrap_or(0.0);
+                        let last_lba = start.saturating_add(count).saturating_sub(1);
+                        if json {
+                            print_json(&serde_json::json!({
+                                "path": path.display().to_string(),
+                                "start_lba": start,
+                                "count": count,
+                                "bytes": total_bytes,
+                                "elapsed_ms": (elapsed * 1000.0).round() as u64,
+                            }))?;
+                        } else {
+                            println!(
+                                "已保存 {} 字节（{} 扇区，LBA {}~{}）→ {}",
+                                total_bytes,
+                                count,
+                                start,
+                                last_lba,
+                                path.display()
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&part_path);
+                        Err((EXIT_FAIL, e))
+                    }
+                }
+            }
+        },
         Command::Sh { command } => {
             let lines = session
                 .system_cmd(&ip, &command)
@@ -830,12 +972,53 @@ fn pad_left(s: &str, width: usize) -> String {
 
 /// 字节数转换为易读大小
 fn format_size(bytes: u64) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
     let b = bytes as f64;
     if b >= GB {
         format!("{:.2} GB", b / GB)
-    } else {
+    } else if b >= MB {
         format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
+}
+
+/// 传输速度（字节/秒）转换为易读格式
+fn format_speed(bytes_per_sec: f64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    if bytes_per_sec >= MB {
+        format!("{:.1} MB/s", bytes_per_sec / MB)
+    } else {
+        format!("{:.1} KB/s", bytes_per_sec / KB)
+    }
+}
+
+/// config.toml [ssd].chunk_mb 换算为单块扇区数
+fn ssd_chunk_sectors(chunk_mb: u32) -> Result<u64, (i32, String)> {
+    match chunk_mb {
+        1 => Ok(2048),
+        2 => Ok(4096),
+        4 => Ok(8192),
+        other => Err((
+            2,
+            format!("config.toml [ssd].chunk_mb 只能为 1、2 或 4，当前为 {other}"),
+        )),
+    }
+}
+
+/// 扇区导出的缺省文件名
+fn default_ssd_dump_name(start: u64, count: u64) -> String {
+    format!("ssd_lba{start}_{count}s.bin")
+}
+
+/// 下载过程中使用的临时文件路径
+fn part_path_for(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
 }
