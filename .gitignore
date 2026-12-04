@@ -18,6 +18,7 @@
 tmp
 bin
 build
+*.bin
 
 book
 target
