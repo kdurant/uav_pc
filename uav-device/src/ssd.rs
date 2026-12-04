@@ -26,6 +26,13 @@ const CMD_SSD_SECTOR_READ: u16 = 0x0400;
 const SSD_READ_TIMEOUT_MS: u64 = 800;
 const SSD_READ_RETRIES: usize = 3;
 
+/// PIO 写扇区：0x0402 设置起始 LBA，0x0403 写入 512 字节
+const CMD_APP_START_LBA: u16 = 0x0402;
+const CMD_SSD_SECTOR_WRITE: u16 = 0x0403;
+/// 单扇区擦除后的等待时间，避免连续命令压满设备端 FIFO
+const ERASE_SETTLE_MS: u64 = 20;
+const ERASE_RETRIES: usize = 3;
+
 /// TCP DMA 读取（0x0401）
 const CMD_SSD_DMA_READ: u16 = 0x0401;
 const DMA_MODE_TCP: u8 = 0x01;
@@ -136,6 +143,73 @@ impl DeviceSession {
             }
         }
         Err(format!("读取扇区 {lba} 失败: {last_err}"))
+    }
+
+    /// 通过 PIO 写命令把连续扇区写成全 0
+    ///
+    /// 每个扇区发送 `0x0402(起始 LBA)` + `0x0403(512 字节全 0)`，等待设备完成
+    /// 后立即读回校验；失败自动重试。命令不能连续灌入，否则设备端命令 FIFO /
+    /// UDP 队列会丢命令，所以逐扇区节流。用于重新初始化文件表。
+    pub async fn erase_ssd_sectors(
+        &self,
+        ip: &str,
+        start_lba: u64,
+        count: u64,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Err("擦除扇区数量必须大于 0".into());
+        }
+        let end = start_lba
+            .checked_add(count)
+            .ok_or_else(|| "扇区范围溢出".to_string())?;
+
+        // 存储中 PIO 命令会被屏蔽，必须先检查状态，避免"假擦除"
+        let status = self.read_status(ip, STATUS_TIMEOUT_MS).await?;
+        if status.ssd_store_enable == 1 {
+            return Err("设备正在存储，请先停止存储后再擦除".into());
+        }
+        if status.sata_dev_identify_done != 1 {
+            return Err("SATA 未就绪，无法擦除".into());
+        }
+        if status.sata_dev_tot_sec_num > 0 && end > status.sata_dev_tot_sec_num {
+            return Err(format!(
+                "擦除范围 {start_lba}..{end} 超出硬盘容量（共 {} 扇区）",
+                status.sata_dev_tot_sec_num
+            ));
+        }
+
+        let zeros = vec![0u8; SSD_SECTOR_SIZE as usize];
+        for lba in start_lba..end {
+            let mut ok = false;
+            for attempt in 1..=ERASE_RETRIES {
+                self.send_command(ip, CMD_APP_START_LBA, lba.to_be_bytes().to_vec())
+                    .await?;
+                self.send_command(ip, CMD_SSD_SECTOR_WRITE, zeros.clone())
+                    .await?;
+
+                // 给设备留出执行时间，避免命令 FIFO 被连续命令灌满后丢命令
+                tokio::time::sleep(Duration::from_millis(ERASE_SETTLE_MS)).await;
+
+                let sector = self
+                    .read_ssd_sector(ip, lba)
+                    .await
+                    .map_err(|e| format!("擦除后校验失败（扇区 {lba}）: {e}"))?;
+                if sector.iter().all(|&b| b == 0) {
+                    ok = true;
+                    break;
+                }
+                log::warn!(
+                    "擦除扇区 {lba} 第 {attempt} 次校验未通过，重试"
+                );
+            }
+            if !ok {
+                return Err(format!(
+                    "擦除扇区 {lba} 失败：重试 {ERASE_RETRIES} 次后仍非全 0"
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     /// 逐槽扫描 SSD 文件表（每次读 1 个槽位的 2 个扇区）

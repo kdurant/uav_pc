@@ -17,6 +17,9 @@ const EXIT_FAIL: i32 = 1;
 const EXIT_NO_DEVICE: i32 = 4;
 const EXIT_PORT_BUSY: i32 = 5;
 
+/// `ssd erase` 固定擦除的扇区数（LBA 0~127）
+const SSD_ERASE_SECTORS: u64 = 128;
+
 #[derive(Parser)]
 #[command(
     name = "uav",
@@ -133,8 +136,8 @@ enum Command {
 
     /// SSD 文件与扇区操作
     #[command(
-        long_about = "SSD 文件与扇区操作。\n\n不带子命令时扫描文件表，列出已存储的数据文件；\nread 子命令按扇区把原始数据保存为二进制文件。",
-        after_help = "示例：\n  uav ssd\n  uav --json ssd\n  uav ssd read 0 16\n  uav ssd read 8192 2048 -o first_mb.bin"
+        long_about = "SSD 文件与扇区操作。\n\n不带子命令时逐槽扫描文件表，列出已存储的数据文件；\nread 子命令按扇区把原始数据保存为二进制文件；\nerase 子命令用 PIO 写命令把文件表开头固定 128 个扇区写成 0。",
+        after_help = "示例：\n  uav ssd\n  uav --json ssd\n  uav ssd read 0 16\n  uav ssd read 8192 2048 -o first_mb.bin\n  uav ssd erase"
     )]
     Ssd {
         #[command(subcommand)]
@@ -270,6 +273,12 @@ enum SsdCmd {
         #[arg(long)]
         force: bool,
     },
+    /// 擦除文件表开头固定扇区（写 0）
+    #[command(
+        long_about = "通过 PIO 写命令（0x0402 + 0x0403）把 SSD 第 0~127 扇区（共 128 个扇区）写成 0。\n\n用于重新初始化文件表。操作不可恢复，需要输入 y 确认。\n设备正在存储或 SATA 未就绪时拒绝执行；逐扇区写入并读回校验，失败自动重试。",
+        after_help = "示例：\n  uav ssd erase\n  uav -y ssd erase"
+    )]
+    Erase,
 }
 
 #[tokio::main]
@@ -668,6 +677,30 @@ async fn run(cli: Cli) -> Result<(), (i32, String)> {
                         Err((EXIT_FAIL, e))
                     }
                 }
+            }
+            Some(SsdCmd::Erase) => {
+                confirm(cli.yes, "擦除 SSD 第 0~127 扇区（内容写 0）")?;
+                let started = std::time::Instant::now();
+                session
+                    .erase_ssd_sectors(&ip, 0, SSD_ERASE_SECTORS)
+                    .await
+                    .map_err(|e| (EXIT_FAIL, e))?;
+                let bytes = SSD_ERASE_SECTORS * SSD_SECTOR_SIZE;
+                if json {
+                    print_json(&serde_json::json!({
+                        "start_lba": 0,
+                        "count": SSD_ERASE_SECTORS,
+                        "bytes": bytes,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }))?;
+                } else {
+                    println!(
+                        "已擦除 {} 个扇区（LBA 0~{}），内容写为 0",
+                        SSD_ERASE_SECTORS,
+                        SSD_ERASE_SECTORS - 1
+                    );
+                }
+                Ok(())
             }
         },
         Command::Sh { command } => {
