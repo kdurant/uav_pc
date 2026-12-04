@@ -283,12 +283,35 @@ export interface SsdFile {
     size: number;
 }
 
+/** SSD 文件表中不完整的条目（有文件名但地址无效/缺失） */
+export interface SsdIncomplete {
+    /** 文件表槽位（0 起） */
+    slot: number;
+    name: string;
+    /** 起始地址（无效时为填充值） */
+    start: number;
+    /** 结束地址（无效时为填充值） */
+    end: number;
+    /** 无效原因 */
+    reason: string;
+}
+
 /** SSD 文件表扫描结果 */
 export interface SsdDirectoryInfo {
     /** 有效文件列表 */
     files: SsdFile[];
     /** 数据区已分配到的末尾扇区（设备下一个文件从这里开始写） */
     maxEnd: number;
+    /** 实际读取的文件表槽位数 */
+    scannedSlots: number;
+    /** 正常结束时遇到的空槽 */
+    emptySlot: number | null;
+    /** 是否扫描完整个文件表 */
+    reachedEnd: boolean;
+    /** 异常中止原因；null 表示正常结束 */
+    error: string | null;
+    /** 导致异常中止的条目 */
+    incomplete: SsdIncomplete | null;
 }
 
 /** SD 卡 GPS 文件（SFTP） */

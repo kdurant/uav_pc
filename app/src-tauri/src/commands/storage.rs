@@ -7,17 +7,38 @@ use std::time::Duration;
 use tauri::ipc::Channel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use uav_device::ssd;
 
-/// 解析名称扇区：前 32 字节为文件名（不足用 0x00 填充，其余用 0xee 填充）。
-/// 全为填充字节或非可打印字符时视为空条目。
-fn parse_ssd_name(sector: &[u8]) -> String {
-    let raw = &sector[..32.min(sector.len())];
-    let end = raw.iter().position(|&b| b == 0x00).unwrap_or(raw.len());
-    let name_bytes = &raw[..end];
-    if name_bytes.is_empty() || !name_bytes.iter().all(|&b| (0x20..0x7f).contains(&b)) {
-        return String::new();
+/// 构造文件名扇区：前 32 字节为 ASCII 文件名（不足补 0x00），其余 480 字节补 0xee
+fn build_ssd_name_sector(name: &str) -> Result<Vec<u8>, String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return Err("文件名不能为空".into());
     }
-    String::from_utf8_lossy(name_bytes).trim().to_string()
+    if bytes.len() > 32 {
+        return Err("文件名不能超过 32 字节".into());
+    }
+    if !bytes.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        return Err("文件名仅支持 ASCII 可打印字符".into());
+    }
+
+    let mut sector = vec![0xeeu8; SSD_SECTOR_SIZE as usize];
+    sector[..32].fill(0);
+    sector[..bytes.len()].copy_from_slice(bytes);
+    Ok(sector)
+}
+
+/// 发送一条 SSD 操作命令
+async fn send_ssd_command(
+    network: &Arc<UdpNetwork>,
+    target: &SocketAddr,
+    cmd: u16,
+    data: Vec<u8>,
+    seq: u16,
+) -> Result<(), String> {
+    let mut frame = Frame::new(cmd, SourceAddr::PC as u16, DestAddr::PS as u16, data);
+    frame.seq = seq;
+    network.send_to(target, &frame).await
 }
 
 /// 读取指定扇区（0x0400），返回该扇区 512 字节原始数据。
@@ -54,7 +75,6 @@ async fn read_ssd_sector(
                     {
                         return Ok(f.data);
                     }
-                    // 扫描期间收到的其他帧（状态/预览等）直接丢弃
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
@@ -65,43 +85,11 @@ async fn read_ssd_sector(
         }
 
         if attempt == 2 {
-            return Err(format!("读取扇区 {} 超时", sector));
+            return Err(format!("读取扇区 {sector} 超时"));
         }
     }
 
-    Err(format!("读取扇区 {} 失败", sector))
-}
-
-/// 构造文件名扇区：前 32 字节为 ASCII 文件名（不足补 0x00），其余 480 字节补 0xee
-fn build_ssd_name_sector(name: &str) -> Result<Vec<u8>, String> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() {
-        return Err("文件名不能为空".into());
-    }
-    if bytes.len() > 32 {
-        return Err("文件名不能超过 32 字节".into());
-    }
-    if !bytes.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
-        return Err("文件名仅支持 ASCII 可打印字符".into());
-    }
-
-    let mut sector = vec![0xeeu8; SSD_SECTOR_SIZE as usize];
-    sector[..32].fill(0);
-    sector[..bytes.len()].copy_from_slice(bytes);
-    Ok(sector)
-}
-
-/// 发送一条 SSD 操作命令
-async fn send_ssd_command(
-    network: &Arc<UdpNetwork>,
-    target: &SocketAddr,
-    cmd: u16,
-    data: Vec<u8>,
-    seq: u16,
-) -> Result<(), String> {
-    let mut frame = Frame::new(cmd, SourceAddr::PC as u16, DestAddr::PS as u16, data);
-    frame.seq = seq;
-    network.send_to(target, &frame).await
+    Err(format!("读取扇区 {sector} 失败"))
 }
 
 /// SSD 文件表扫描结果
@@ -112,65 +100,135 @@ struct SsdDirectory {
     first_free: Option<usize>,
     /// 已有文件数据区的最大结束地址
     max_end: u64,
+    /// 实际读取的文件表槽位数
+    scanned_slots: usize,
+    /// 正常结束时遇到的空槽
+    empty_slot: Option<usize>,
+    /// 异常中止原因；None 表示正常结束
+    error: Option<String>,
+    /// 导致异常中止的条目
+    incomplete: Option<SsdIncompleteInfo>,
+    /// 是否扫描完整个文件表
+    reached_end: bool,
 }
 
-/// 扫描 SSD 文件表（0x0400），返回有效文件、空闲槽位与数据区末尾
+/// 有文件名但起止地址无效/缺失的条目（返回给前端）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SsdIncompleteInfo {
+    pub slot: usize,
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+    pub reason: String,
+}
+
+/// 逐槽扫描 SSD 文件表（每次读 1 个槽位的 2 个扇区）
+///
+/// `stop_on_anomaly = true`：列表检索，遇到异常条目立即中止并记录原因；
+/// `stop_on_anomaly = false`：开始存储前查找空闲槽位，跳过不完整条目继续扫描。
 async fn scan_ssd_directory(
     network: &Arc<UdpNetwork>,
     target: &SocketAddr,
     rx: &mut broadcast::Receiver<(Frame, SocketAddr)>,
+    stop_on_anomaly: bool,
 ) -> Result<SsdDirectory, String> {
-    let mut files: Vec<SsdFile> = Vec::new();
-    let mut first_free: Option<usize> = None;
-    let mut empty_run = 0usize;
-    let mut max_end = SSD_DATA_START;
+    let mut dir = SsdDirectory {
+        files: Vec::new(),
+        first_free: None,
+        max_end: ssd::SSD_DATA_START,
+        scanned_slots: 0,
+        empty_slot: None,
+        error: None,
+        incomplete: None,
+        reached_end: false,
+    };
     let mut seq: u16 = 0;
 
-    for i in 0..SSD_MAX_FILES {
-        // 文件名在偶数扇区 2i，起止地址在奇数扇区 2i+1
-        let name_sector = read_ssd_sector(network, target, rx, (2 * i) as u64, seq).await?;
+    for slot in 0..ssd::SSD_MAX_FILES {
+        let name_sector = read_ssd_sector(network, target, rx, (2 * slot) as u64, seq)
+            .await
+            .map_err(|e| format!("读取槽位 {slot} 名称扇区失败: {e}"))?;
         seq = seq.wrapping_add(1);
+        dir.scanned_slots = slot + 1;
 
-        let name = parse_ssd_name(&name_sector);
-        if name.is_empty() {
-            if first_free.is_none() {
-                first_free = Some(i);
+        if ssd::parse_ssd_name(&name_sector).is_empty() {
+            match ssd::parse_ssd_slot(slot, &name_sector, None) {
+                ssd::SsdSlot::Empty => {
+                    dir.first_free = Some(slot);
+                    dir.empty_slot = Some(slot);
+                    return Ok(dir);
+                }
+                ssd::SsdSlot::Corrupt(reason) => {
+                    if stop_on_anomaly {
+                        dir.error = Some(format!("{reason}；已停止扫描"));
+                        return Ok(dir);
+                    }
+                    // 存储模式下该槽位可直接被新文件名覆盖
+                    dir.first_free = Some(slot);
+                    dir.empty_slot = Some(slot);
+                    return Ok(dir);
+                }
+                _ => unreachable!(),
             }
-            empty_run += 1;
-            if empty_run >= SSD_EMPTY_STOP {
-                break;
-            }
-            continue;
         }
-        empty_run = 0;
 
-        let addr_sector =
-            read_ssd_sector(network, target, rx, (2 * i + 1) as u64, seq).await?;
+        let addr_sector = read_ssd_sector(network, target, rx, (2 * slot + 1) as u64, seq)
+            .await
+            .map_err(|e| format!("读取槽位 {slot} 地址扇区失败: {e}"))?;
         seq = seq.wrapping_add(1);
 
-        let start = u64::from_be_bytes(addr_sector[0..8].try_into().unwrap());
-        let end = u64::from_be_bytes(addr_sector[8..16].try_into().unwrap());
-
-        // 地址合法才视为有效文件（数据区从 8192 扇区开始，结束地址须大于起始地址）
-        if start >= SSD_DATA_START && end > start {
-            max_end = max_end.max(end);
-            files.push(SsdFile {
-                name,
-                start,
-                end,
-                size: (end - start) * SSD_SECTOR_SIZE,
-            });
-        } else if start >= SSD_DATA_START {
-            // 已创建但尚未写入结束地址的文件：避免新文件覆盖其数据区
-            max_end = max_end.max(start);
+        match ssd::parse_ssd_slot(slot, &name_sector, Some(&addr_sector)) {
+            ssd::SsdSlot::File(f) => {
+                dir.max_end = dir.max_end.max(f.end_lba);
+                dir.files.push(SsdFile {
+                    name: f.name,
+                    start: f.start_lba,
+                    end: f.end_lba,
+                    size: f.size_bytes,
+                });
+            }
+            ssd::SsdSlot::Incomplete(e) => {
+                // 非填充的真实起始地址仍可能占用数据区，避免新文件覆盖
+                if e.start_lba >= ssd::SSD_DATA_START && !e.reason.contains("填充") {
+                    dir.max_end = dir.max_end.max(e.start_lba);
+                }
+                if stop_on_anomaly {
+                    dir.error = Some(format!(
+                        "槽位 {} 文件信息不完整：{}，{}；已停止扫描",
+                        e.slot, e.name, e.reason
+                    ));
+                    dir.incomplete = Some(SsdIncompleteInfo {
+                        slot: e.slot,
+                        name: e.name,
+                        start: e.start_lba,
+                        end: e.end_lba,
+                        reason: e.reason,
+                    });
+                    return Ok(dir);
+                }
+                // 存储模式：跳过不完整条目，继续查找空闲槽位
+                log::warn!(
+                    "SSD 槽位 {} 文件信息不完整（{}），已跳过",
+                    e.slot,
+                    e.reason
+                );
+            }
+            ssd::SsdSlot::Corrupt(reason) => {
+                if stop_on_anomaly {
+                    dir.error = Some(format!("{reason}；已停止扫描"));
+                    return Ok(dir);
+                }
+                dir.first_free = Some(slot);
+                dir.empty_slot = Some(slot);
+                return Ok(dir);
+            }
+            ssd::SsdSlot::Empty => unreachable!(),
         }
     }
 
-    Ok(SsdDirectory {
-        files,
-        first_free,
-        max_end,
-    })
+    dir.reached_end = true;
+    Ok(dir)
 }
 
 /// SSD 文件表扫描结果（返回给前端）
@@ -181,9 +239,19 @@ pub struct SsdDirectoryInfo {
     pub files: Vec<SsdFile>,
     /// 数据区已分配到的末尾扇区（设备下一个文件从这里开始写）
     pub max_end: u64,
+    /// 实际读取的文件表槽位数
+    pub scanned_slots: usize,
+    /// 正常结束时遇到的空槽
+    pub empty_slot: Option<usize>,
+    /// 是否扫描完整个文件表
+    pub reached_end: bool,
+    /// 异常中止原因；None 表示正常结束
+    pub error: Option<String>,
+    /// 导致异常中止的条目
+    pub incomplete: Option<SsdIncompleteInfo>,
 }
 
-/// 检索 SSD 已存储文件：逐条目读取文件表（0x0400），返回文件名/起始/结束/大小
+/// 检索 SSD 已存储文件：逐槽读取文件表，遇到异常条目立即中止并返回原因
 #[tauri::command]
 pub async fn list_ssd_files(
     app: AppHandle,
@@ -197,6 +265,30 @@ pub async fn list_ssd_files(
         .parse()
         .map_err(|e| format!("Invalid device address: {}", e))?;
 
+    // 设备正在存储或 SATA 未就绪时，提前给出明确提示。
+    // 刚停止存储时状态推送可能还没更新，先等待最多 1.5s 让 store_enable 归 0。
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        let status = {
+            let state = app.state::<Arc<Mutex<NetworkState>>>();
+            let guard = state.lock().await;
+            guard.last_status.clone()
+        };
+        match status.as_ref() {
+            Some(st) if st.ssd_store_enable == 1 => {
+                if std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                return Err("设备正在存储，请先停止存储后再检索文件".into());
+            }
+            Some(st) if st.sata_dev_identify_done != 1 => {
+                return Err("SATA 未连接，无法检索 SSD 文件".into());
+            }
+            _ => break,
+        }
+    }
+
     // 先订阅广播通道，避免设备响应早于订阅而丢失
     let mut rx = {
         let state = app.state::<Arc<Mutex<NetworkState>>>();
@@ -204,16 +296,23 @@ pub async fn list_ssd_files(
         guard.frame_tx.subscribe()
     };
 
-    let dir = scan_ssd_directory(&network, &target, &mut rx).await?;
+    let dir = scan_ssd_directory(&network, &target, &mut rx, true).await?;
     log::info!(
-        "Listed {} SSD file(s) from {}, data end LBA {}",
+        "Listed {} SSD file(s), scanned {} slot(s), error={:?}, from {}, data end LBA {}",
         dir.files.len(),
+        dir.scanned_slots,
+        dir.error,
         device_ip,
         dir.max_end
     );
     Ok(SsdDirectoryInfo {
         files: dir.files,
         max_end: dir.max_end,
+        scanned_slots: dir.scanned_slots,
+        empty_slot: dir.empty_slot,
+        reached_end: dir.reached_end,
+        error: dir.error,
+        incomplete: dir.incomplete,
     })
 }
 
@@ -255,7 +354,10 @@ pub async fn set_ssd_store(
         guard.frame_tx.subscribe()
     };
 
-    let dir = scan_ssd_directory(&network, &target, &mut rx).await?;
+    let dir = scan_ssd_directory(&network, &target, &mut rx, false).await?;
+    if let Some(err) = &dir.error {
+        return Err(err.clone());
+    }
     let slot = dir
         .first_free
         .ok_or_else(|| "SSD 文件表已满（最多 1024 个文件）".to_string())?;
@@ -757,25 +859,8 @@ pub fn cancel_ssd_download() {
 mod tests {
     use super::{
         build_gps_list_command, build_ssd_name_sector, chunk_sectors_from_mb, parse_gps_files,
-        parse_ssd_name, sanitize_filename, shell_quote, GPS_NO_SD_MARKER,
+        sanitize_filename, shell_quote, GPS_NO_SD_MARKER,
     };
-
-    #[test]
-    fn test_parse_name_normal() {
-        let mut sec = vec![0u8; 512];
-        sec[..19].copy_from_slice(b"2026-07-14 14-04-10");
-        for b in &mut sec[32..] {
-            *b = 0xee;
-        }
-        assert_eq!(parse_ssd_name(&sec), "2026-07-14 14-04-10");
-    }
-
-    #[test]
-    fn test_parse_name_erased() {
-        assert_eq!(parse_ssd_name(&vec![0xeeu8; 512]), "");
-        assert_eq!(parse_ssd_name(&vec![0xddu8; 512]), "");
-        assert_eq!(parse_ssd_name(&vec![0x00u8; 512]), "");
-    }
 
     #[test]
     fn test_build_name_sector() {
@@ -786,7 +871,6 @@ mod tests {
         assert_eq!(sec[31], 0x00);
         assert_eq!(sec[32], 0xee);
         assert_eq!(sec[511], 0xee);
-        assert_eq!(parse_ssd_name(&sec), "uav_20261023_120000");
 
         assert!(build_ssd_name_sector("").is_err());
         assert!(build_ssd_name_sector("文件名").is_err());

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted } from "vue";
-import type { SsdDownloadState } from "../types";
+import type { SsdDirectoryInfo, SsdDownloadState, SsdIncomplete } from "../types";
 
 interface DrawerFile {
     name: string;
@@ -18,6 +18,8 @@ const props = defineProps<{
     loading: boolean;
     error: string;
     files: DrawerFile[];
+    /** SSD 文件表完整扫描结果（仅 ssd 模式） */
+    diagnosis?: SsdDirectoryInfo | null;
     /** 当前下载状态；null 表示没有下载任务 */
     download?: SsdDownloadState | null;
     /** 是否允许下载（连接正常、未存储、无并发任务） */
@@ -65,6 +67,11 @@ const totalSize = computed(() =>
     props.files.reduce((sum, f) => sum + (f.size ?? 0), 0)
 );
 
+/** 不完整条目的地址显示：填充值用 — 代替 */
+function incompleteRange(e: SsdIncomplete): string {
+    return e.reason.includes("填充") ? "—" : `${e.start} ~ ${e.end}`;
+}
+
 function onKeydown(e: KeyboardEvent) {
     if (e.key === "Escape" && props.visible) emit("close");
 }
@@ -86,6 +93,9 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
                                 共 {{ files.length }} 个文件
                                 <template v-if="files.length">
                                     · 合计 {{ formatSize(totalSize) }}
+                                </template>
+                                <template v-if="mode === 'ssd' && diagnosis && diagnosis.error">
+                                    · 文件表异常
                                 </template>
                             </p>
                         </div>
@@ -134,7 +144,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
                         <div v-if="loading" class="state">
                             <span class="spinner"></span>
                             <p class="state-title">正在检索文件...</p>
-                            <p class="state-desc">需要通过设备逐扇区读取目录，请稍候</p>
+                            <p class="state-desc">正在通过 DMA 读取设备 SSD 文件表，请稍候</p>
                         </div>
 
                         <!-- 错误 -->
@@ -145,71 +155,114 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
                             <button class="retry-btn" @click="emit('refresh')">重试</button>
                         </div>
 
-                        <!-- 空 -->
-                        <div v-else-if="!files.length" class="state">
-                            <div class="state-icon">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
-                                    stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
-                                </svg>
+                        <template v-else>
+                            <!-- 文件表格 -->
+                            <div v-if="files.length" class="table-wrap">
+                                <table class="file-table">
+                                    <thead>
+                                        <tr>
+                                            <th class="col-name">文件名</th>
+                                            <template v-if="mode === 'ssd'">
+                                                <th class="col-num">起始地址</th>
+                                                <th class="col-num">结束地址</th>
+                                                <th class="col-num">大小</th>
+                                            </template>
+                                            <template v-else>
+                                                <th class="col-num">大小</th>
+                                                <th class="col-time">修改时间</th>
+                                            </template>
+                                            <th class="col-action">操作</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <tr v-for="f in files" :key="f.name + '-' + (f.start ?? 0)">
+                                            <td class="col-name" :title="f.name">{{ f.name }}</td>
+                                            <template v-if="mode === 'ssd'">
+                                                <td class="col-num">{{ f.start }}</td>
+                                                <td class="col-num">{{ f.end }}</td>
+                                                <td class="col-num">{{ formatSize(f.size ?? 0) }}</td>
+                                            </template>
+                                            <template v-else>
+                                                <td class="col-num">{{ formatSize(f.size ?? 0) }}</td>
+                                                <td class="col-time">{{ formatMtime(f.mtime) }}</td>
+                                            </template>
+                                            <td class="col-action">
+                                                <div class="row-actions">
+                                                    <button
+                                                        class="row-btn"
+                                                        :disabled="!canDownload || !!download || !!deleting || (mode === 'ssd' && (f.end ?? 0) <= (f.start ?? 0))"
+                                                        @click="emit('download', f)"
+                                                    >
+                                                        下载
+                                                    </button>
+                                                    <button
+                                                        v-if="mode === 'gps'"
+                                                        class="row-btn danger"
+                                                        :disabled="!!download || !!deleting"
+                                                        @click="emit('delete', f)"
+                                                    >
+                                                        删除
+                                                    </button>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    </tbody>
+                                </table>
                             </div>
-                            <p class="state-title">暂无文件</p>
-                            <p class="state-desc">设备当前目录下没有可显示的文件</p>
-                        </div>
 
-                        <!-- 文件表格 -->
-                        <div v-else class="table-wrap">
-                            <table class="file-table">
-                                <thead>
-                                    <tr>
-                                        <th class="col-name">文件名</th>
-                                        <template v-if="mode === 'ssd'">
-                                            <th class="col-num">起始地址</th>
-                                            <th class="col-num">结束地址</th>
-                                            <th class="col-num">大小</th>
-                                        </template>
-                                        <template v-else>
-                                            <th class="col-num">大小</th>
-                                            <th class="col-time">修改时间</th>
-                                        </template>
-                                        <th class="col-action">操作</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    <tr v-for="f in files" :key="f.name + '-' + (f.start ?? 0)">
-                                        <td class="col-name" :title="f.name">{{ f.name }}</td>
-                                        <template v-if="mode === 'ssd'">
-                                            <td class="col-num">{{ f.start }}</td>
-                                            <td class="col-num">{{ f.end }}</td>
-                                            <td class="col-num">{{ formatSize(f.size ?? 0) }}</td>
-                                        </template>
-                                        <template v-else>
-                                            <td class="col-num">{{ formatSize(f.size ?? 0) }}</td>
-                                            <td class="col-time">{{ formatMtime(f.mtime) }}</td>
-                                        </template>
-                                        <td class="col-action">
-                                            <div class="row-actions">
-                                                <button
-                                                    class="row-btn"
-                                                    :disabled="!canDownload || !!download || !!deleting || (mode === 'ssd' && (f.end ?? 0) <= (f.start ?? 0))"
-                                                    @click="emit('download', f)"
-                                                >
-                                                    下载
-                                                </button>
-                                                <button
-                                                    v-if="mode === 'gps'"
-                                                    class="row-btn danger"
-                                                    :disabled="!!download || !!deleting"
-                                                    @click="emit('delete', f)"
-                                                >
-                                                    删除
-                                                </button>
-                                            </div>
-                                        </td>
-                                    </tr>
-                                </tbody>
-                            </table>
-                        </div>
+                            <!-- SSD 文件表异常 -->
+                            <div
+                                v-if="mode === 'ssd' && diagnosis && diagnosis.error"
+                                class="diag-wrap"
+                                :class="{ 'has-files': files.length }"
+                            >
+                                <h4 class="diag-title">文件表异常，已停止扫描</h4>
+                                <p class="diag-error">{{ diagnosis.error }}</p>
+
+                                <div v-if="diagnosis.incomplete" class="diag-block">
+                                    <table class="diag-table">
+                                        <thead>
+                                            <tr>
+                                                <th class="col-num">槽位</th>
+                                                <th class="col-name">文件名</th>
+                                                <th class="col-num">地址</th>
+                                                <th class="col-reason">原因</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <tr>
+                                                <td class="col-num">{{ diagnosis.incomplete.slot }}</td>
+                                                <td class="col-name" :title="diagnosis.incomplete.name">
+                                                    {{ diagnosis.incomplete.name }}
+                                                </td>
+                                                <td class="col-num">{{ incompleteRange(diagnosis.incomplete) }}</td>
+                                                <td class="col-reason">{{ diagnosis.incomplete.reason }}</td>
+                                            </tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+
+                                <p class="diag-tip">
+                                    已读取 {{ diagnosis.scannedSlots }} 个槽位（每个槽位 2 个扇区）；
+                                    可用 <code>uav ssd read 0 16 -o file_table.bin</code> 导出文件表原始数据。
+                                </p>
+                            </div>
+
+                            <!-- 空 -->
+                            <div
+                                v-if="!files.length && !(mode === 'ssd' && diagnosis && diagnosis.error)"
+                                class="state"
+                            >
+                                <div class="state-icon">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+                                        stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+                                    </svg>
+                                </div>
+                                <p class="state-title">暂无文件</p>
+                                <p class="state-desc">设备当前目录下没有可显示的文件</p>
+                            </div>
+                        </template>
                     </div>
 
                     <footer class="drawer-foot">
@@ -595,6 +648,109 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
 
 .file-table tbody tr:hover {
     background: var(--bg-inset);
+}
+
+/* 文件表诊断 */
+.diag-wrap {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 14px 16px 16px;
+}
+
+.diag-wrap.has-files {
+    flex: 0 1 auto;
+    max-height: 42%;
+    border-top: 1px solid var(--border-color);
+    background: var(--bg-inset);
+}
+
+.diag-title {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+}
+
+.diag-error {
+    margin-bottom: 8px;
+    color: var(--error);
+    font-size: 12px;
+    line-height: 1.6;
+    word-break: break-all;
+}
+
+.diag-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    margin-bottom: 6px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.diag-block {
+    margin-top: 10px;
+}
+
+.diag-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+}
+
+.diag-table th,
+.diag-table td {
+    padding: 6px 8px;
+    text-align: left;
+    white-space: nowrap;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.diag-table th {
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 650;
+}
+
+.diag-table .col-num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.diag-table .col-name {
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.diag-table .col-reason {
+    white-space: normal;
+    color: var(--warning);
+}
+
+.diag-hints {
+    margin: 10px 0 0 16px;
+    padding: 0;
+    list-style: disc;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    line-height: 1.7;
+}
+
+.diag-tip {
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--text-tertiary);
+}
+
+.diag-tip code {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-tertiary);
+    font-family: var(--font-mono);
 }
 
 /* 底部 */

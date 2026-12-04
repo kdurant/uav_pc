@@ -446,6 +446,10 @@
   margin-top: 10px;
 }
 
+.hint.warn {
+  color: var(--warning);
+}
+
 .laser-warning {
   margin: 8px 0 10px;
   padding: 8px 10px;

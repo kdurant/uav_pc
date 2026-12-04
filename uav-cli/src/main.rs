@@ -522,7 +522,9 @@ async fn run(cli: Cli) -> Result<(), (i32, String)> {
                     return Ok(());
                 }
                 if dir.files.is_empty() {
-                    println!("无文件");
+                    if dir.error.is_none() {
+                        println!("无文件");
+                    }
                 } else {
                     println!(
                         "{}  {}  {}  {}  {}",
@@ -547,6 +549,10 @@ async fn run(cli: Cli) -> Result<(), (i32, String)> {
                         dir.files.len(),
                         dir.max_end_lba
                     );
+                }
+
+                if let Some(err) = &dir.error {
+                    return Err((EXIT_FAIL, err.clone()));
                 }
                 Ok(())
             }

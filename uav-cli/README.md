@@ -177,6 +177,9 @@ uav --json ssd
 扫描设备 SSD 文件表，列出已存储的数据文件（文件名、起止扇区、大小），并显示数据区末尾扇区。
 
 - 文件表位于 SSD 前 2048 个扇区，数据区从 8192 扇区开始
+- 逐槽读取（每槽 2 个扇区：文件名 + 起止地址）
+- 遇到空白槽位（全 0 或 0xFF/0xEE/0xDD 填充）视为文件表结束
+- 遇到有文件名但起止地址无效/缺失、或名称扇区格式异常时，立即停止扫描并返回错误原因（退出码 1）
 - 设备正在存储或 SATA 未就绪时无法读取
 
 输出示例：
@@ -189,7 +192,15 @@ uav --json ssd
 共 2 个文件，数据区末尾扇区 684032
 ```
 
-JSON 字段：`files[]`（`slot`、`name`、`start_lba`、`end_lba`、`size_bytes`）与 `max_end_lba`。
+文件表异常时直接中止并提示原因：
+
+```
+错误: 槽位 0 文件信息不完整：land_2026_11_23_14_39_22，起止地址为 0xEE 填充（文件信息未写入）；已停止扫描
+```
+
+JSON 字段：`files[]`（`slot`、`name`、`start_lba`、`end_lba`、`size_bytes`）、`max_end_lba`、
+`scanned_slots`、`first_free_slot`、`empty_slot`、`reached_end`、`error`、
+`incomplete`（异常条目，含 `slot`、`name`、`start_lba`、`end_lba`、`reason`，正常时为 null）。
 
 ### 读取扇区到文件
 

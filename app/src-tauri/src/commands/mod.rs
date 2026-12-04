@@ -60,10 +60,6 @@ pub struct SsdStoreStarted {
 
 /// SSD 扇区大小（字节）
 const SSD_SECTOR_SIZE: u64 = 512;
-/// 文件表最大条目数（fs.md：扇区 0~2047，每个文件占 2 个扇区）
-const SSD_MAX_FILES: usize = 1024;
-/// 连续多少个空条目后认为文件表结束
-const SSD_EMPTY_STOP: usize = 16;
 /// 数据区起始扇区
 const SSD_DATA_START: u64 = 8192;
 

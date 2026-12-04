@@ -90,6 +90,8 @@ async function toggleStore() {
 
 // ===== SSD 已存储文件检索 =====
 const ssdFiles = ref<SsdFile[]>([]);
+/** 最近一次扫描的完整结果（含不完整条目与空槽统计） */
+const ssdDirectory = ref<SsdDirectoryInfo | null>(null);
 // 同步给设备状态面板，用于显示 SSD 剩余容量
 const {
   maxEndSector: ssdMaxEnd,
@@ -102,12 +104,18 @@ const {
 watch(
   () => [props.connected, props.deviceIp] as const,
   ([connected]) => {
-    if (!connected) clearSsdUsage();
+    if (!connected) {
+      clearSsdUsage();
+      ssdDirectory.value = null;
+    }
   }
 );
 watch(
   () => props.deviceIp,
-  () => clearSsdUsage()
+  () => {
+    clearSsdUsage();
+    ssdDirectory.value = null;
+  }
 );
 
 const ssdLoading = ref(false);
@@ -358,6 +366,7 @@ async function loadSsdFiles(openDrawer: boolean) {
     const dir = await invoke<SsdDirectoryInfo>("list_ssd_files", {
       deviceIp: props.deviceIp,
     });
+    ssdDirectory.value = dir;
     ssdFiles.value = dir.files;
     setSsdUsage(dir.files, dir.maxEnd);
   } catch (e) {
@@ -634,7 +643,22 @@ async function doDeleteAllGpsFiles() {
           <span class="summary-main">{{ ssdFiles.length }} 个文件</span>
           <span class="summary-sub">合计 {{ formatSize(ssdTotalSize) }}</span>
         </div>
+        <p v-if="ssdDirectory && ssdDirectory.error" class="hint warn">
+          文件表异常，已停止扫描
+        </p>
         <button class="block view-btn" @click="ssdDrawerVisible = true">查看文件列表</button>
+      </template>
+      <template v-else-if="ssdDirectory">
+        <p class="ssd-empty">
+          {{ ssdDirectory.error ? "文件表异常，已停止扫描" : "无文件" }}
+        </p>
+        <button
+          v-if="ssdDirectory.error"
+          class="block view-btn"
+          @click="ssdDrawerVisible = true"
+        >
+          查看诊断
+        </button>
       </template>
       <p v-else class="ssd-empty">暂无文件，点击“检索文件”</p>
 
@@ -679,6 +703,7 @@ async function doDeleteAllGpsFiles() {
       :loading="ssdLoading"
       :error="ssdError"
       :files="ssdFiles"
+      :diagnosis="ssdDirectory"
       :download="downloadState"
       :can-download="canDownloadSsd"
       :download-error="downloadError"
